@@ -32,7 +32,8 @@ class Link:
         """
         self.name = name
         # xyz for visual
-        self.xyz = [-_ for _ in xyz]  # reverse the sign of xyz
+        # 保留 link 坐标供 Write.py 计算 joint origin；生成网格标签时单独使用局部零点。
+        self.xyz = [-_ for _ in xyz]
         # xyz for center of mass
         self.center_of_mass = center_of_mass
         self.link_xml = None
@@ -65,7 +66,8 @@ class Link:
         # visual
         visual = SubElement(link, 'visual')
         origin_v = SubElement(visual, 'origin')
-        origin_v.attrib = {'xyz':' '.join([str(_) for _ in self.xyz]), 'rpy':'0 0 0'}
+        # STL 已经是 occurrence 局部坐标，visual 不再叠加全局位移。
+        origin_v.attrib = {'xyz':'0 0 0', 'rpy':'0 0 0'}
         geometry_v = SubElement(visual, 'geometry')
         mesh_v = SubElement(geometry_v, 'mesh')
         mesh_v.attrib = {'filename':'file://' + '$(find %s)' % self.pkg_name + self.remain_repo_addr + self.name + '.stl','scale':'0.001 0.001 0.001'}
@@ -75,7 +77,7 @@ class Link:
         # collision
         collision = SubElement(link, 'collision')
         origin_c = SubElement(collision, 'origin')
-        origin_c.attrib = {'xyz':' '.join([str(_) for _ in self.xyz]), 'rpy':'0 0 0'}
+        origin_c.attrib = {'xyz':'0 0 0', 'rpy':'0 0 0'}
         geometry_c = SubElement(collision, 'geometry')
         mesh_c = SubElement(geometry_c, 'mesh')
         mesh_c.attrib = {'filename':'file://' + '$(find %s)' % self.pkg_name + self.remain_repo_addr + self.name + '.stl','scale':'0.001 0.001 0.001'}

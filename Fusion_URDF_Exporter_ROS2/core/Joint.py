@@ -5,12 +5,12 @@ Created on Sun May 12 20:17:17 2019
 @author: syuntoku
 """
 
-import adsk, re
+import adsk, re, math
 from xml.etree.ElementTree import Element, SubElement
 from ..utils import utils
 
 class Joint:
-    def __init__(self, name, xyz, axis, parent, child, joint_type, upper_limit, lower_limit):
+    def __init__(self, name, xyz, axis, parent, child, joint_type, upper_limit, lower_limit, rpy=None):
         """
         Attributes
         ----------
@@ -41,6 +41,7 @@ class Joint:
         self.axis = axis  # for 'revolute' and 'continuous'
         self.upper_limit = upper_limit  # for 'revolute' and 'prismatic'
         self.lower_limit = lower_limit  # for 'revolute' and 'prismatic'
+        self.rpy = rpy or [0.0, 0.0, 0.0]
         
     def make_joint_xml(self):
         """
@@ -50,7 +51,8 @@ class Joint:
         joint.attrib = {'name':self.name, 'type':self.type}
         
         origin = SubElement(joint, 'origin')
-        origin.attrib = {'xyz':' '.join([str(_) for _ in self.xyz]), 'rpy':'0 0 0'}
+        origin.attrib = {'xyz':' '.join([str(_) for _ in self.xyz]),
+                         'rpy':' '.join([str(_) for _ in self.rpy])}
         parent = SubElement(joint, 'parent')
         parent.attrib = {'link':self.parent}
         child = SubElement(joint, 'child')
@@ -123,8 +125,43 @@ def make_joints_dict(root, msg):
     'PinSlot', 'Planner', 'Ball']  # these are the names in urdf
 
     joints_dict = {}
-    
-    for joint in root.joints:
+
+    def relative_rpy(parent_occurrence, child_occurrence):
+        """把 Fusion 父子 occurrence 的相对旋转转换为 URDF roll-pitch-yaw。"""
+        try:
+            pm = parent_occurrence.transform.asArray()
+            cm = child_occurrence.transform.asArray()
+            # Fusion 矩阵按行读取旋转块；父旋转正交，因此逆矩阵等于转置。
+            pr = [[pm[0], pm[1], pm[2]], [pm[4], pm[5], pm[6]], [pm[8], pm[9], pm[10]]]
+            cr = [[cm[0], cm[1], cm[2]], [cm[4], cm[5], cm[6]], [cm[8], cm[9], cm[10]]]
+            rr = [[sum(pr[k][i] * cr[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+            pitch = math.asin(max(-1.0, min(1.0, -rr[2][0])))
+            if abs(math.cos(pitch)) > 1e-8:
+                roll = math.atan2(rr[2][1], rr[2][2])
+                yaw = math.atan2(rr[1][0], rr[0][0])
+            else:
+                roll = 0.0
+                yaw = math.atan2(-rr[0][1], rr[1][1])
+            return [round(roll, 6), round(pitch, 6), round(yaw, 6)]
+        except Exception:
+            return [0.0, 0.0, 0.0]
+
+    # 同时读取普通 Joint 和 AsBuiltJoint；原版只读 root.joints，会漏掉固定关系。
+    joints = []
+    seen_tokens = set()
+    for collection_name in ('joints', 'asBuiltJoints'):
+        try:
+            collection = getattr(root, collection_name)
+            for item in collection:
+                token = getattr(item, 'entityToken', None) or str(id(item))
+                if token not in seen_tokens:
+                    seen_tokens.add(token)
+                    joints.append(item)
+        except Exception:
+            # 兼容没有 asBuiltJoints 属性的 Fusion 版本。
+            pass
+
+    for joint in joints:
         joint_dict = {}
         joint_type = joint_type_list[joint.jointMotion.jointType]
         joint_dict['type'] = joint_type
@@ -133,6 +170,8 @@ def make_joints_dict(root, msg):
         joint_dict['axis'] = [0, 0, 0]
         joint_dict['upper_limit'] = 0.0
         joint_dict['lower_limit'] = 0.0
+        joint_dict['rpy'] = relative_rpy(joint.occurrenceTwo, joint.occurrenceOne)
+        joint_dict['joint_origin'] = None
         
         # support  "Revolute", "Rigid" and "Slider"
         if joint_type == 'revolute':
@@ -176,56 +215,30 @@ def make_joints_dict(root, msg):
         joint_dict['child'] = re.sub('[ :()]', '_', joint.occurrenceOne.name)
         
         
-        #There seem to be a problem with geometryOrOriginTwo. To calcualte the correct orogin of the generated stl files following approach was used.
-        #https://forums.autodesk.com/t5/fusion-360-api-and-scripts/difference-of-geometryororiginone-and-geometryororiginonetwo/m-p/9837767
-        #Thanks to Masaki Yamamoto!
-        
-        # Coordinate transformation by matrix
-        # M: 4x4 transformation matrix
-        # a: 3D vector
-        def trans(M, a):
-            ex = [M[0],M[4],M[8]]
-            ey = [M[1],M[5],M[9]]
-            ez = [M[2],M[6],M[10]]
-            oo = [M[3],M[7],M[11]]
-            b = [0, 0, 0]
-            for i in range(3):
-                b[i] = a[0]*ex[i]+a[1]*ey[i]+a[2]*ez[i]+oo[i]
-            return(b)
-
-
-        # Returns True if two arrays are element-wise equal within a tolerance
-        def allclose(v1, v2, tol=1e-6):
-            return( max([abs(a-b) for a,b in zip(v1, v2)]) < tol )
-
+        # URDF 的 joint frame 必须放在 child link 的装配原点。
+        # Fusion 的 geometryOrOriginTwo 是“选取的关节几何点”，它可以与
+        # child component 的原点相差很远（夹爪就是这种情况）。直接使用它
+        # 会让整个 link 偏移。这里统一使用父、子 occurrence 原点的相对变换。
         try:
-            xyz_from_one_to_joint = joint.geometryOrOriginOne.origin.asArray() # Relative Joint pos
-            xyz_from_two_to_joint = joint.geometryOrOriginTwo.origin.asArray() # Relative Joint pos
-            xyz_of_one            = joint.occurrenceOne.transform.translation.asArray() # Link origin
-            xyz_of_two            = joint.occurrenceTwo.transform.translation.asArray() # Link origin
-            M_two = joint.occurrenceTwo.transform.asArray() # Matrix as a 16 element array.
+            child_world = joint.occurrenceOne.transform.translation.asArray()
+            parent_world = joint.occurrenceTwo.transform.translation.asArray()
+            parent_matrix = joint.occurrenceTwo.transform.asArray()
+            delta = [child_world[i] - parent_world[i] for i in range(3)]
 
-        # Compose joint position
-            case1 = allclose(xyz_from_two_to_joint, xyz_from_one_to_joint)
-            case2 = allclose(xyz_from_two_to_joint, xyz_of_one)
-            if case1 or case2:
-                xyz_of_joint = xyz_from_two_to_joint
-            else:
-                xyz_of_joint = trans(M_two, xyz_from_two_to_joint)
-
-
-            joint_dict['xyz'] = [round(i / 100.0, 6) for i in xyz_of_joint]  # converted to meter
-
-        except:
-            try:
-                if type(joint.geometryOrOriginTwo)==adsk.fusion.JointOrigin:
-                    data = joint.geometryOrOriginTwo.geometry.origin.asArray()
-                else:
-                    data = joint.geometryOrOriginTwo.origin.asArray()
-                joint_dict['xyz'] = [round(i / 100.0, 6) for i in data]  # converted to meter
-            except:
-                msg = joint.name + " doesn't have joint origin. Please set it and run again."
-                break
+            # Fusion 的旋转矩阵按行读取；R_parent^T * delta 把世界位移
+            # 转到 parent link 坐标系。单位从 cm 转成 URDF 使用的 m。
+            local = [
+                parent_matrix[0] * delta[0] + parent_matrix[4] * delta[1] + parent_matrix[8] * delta[2],
+                parent_matrix[1] * delta[0] + parent_matrix[5] * delta[1] + parent_matrix[9] * delta[2],
+                parent_matrix[2] * delta[0] + parent_matrix[6] * delta[1] + parent_matrix[10] * delta[2],
+            ]
+            joint_dict['joint_origin'] = [round(value / 100.0, 6) for value in local]
+            # 惯量中心仍然以装配世界坐标计算，不能复用相对 joint origin。
+            joint_dict['child_world_xyz'] = [round(value / 100.0, 6) for value in child_world]
+            joint_dict['xyz'] = joint_dict['joint_origin']
+        except Exception:
+            msg = joint.name + " doesn't have a readable parent/child occurrence transform."
+            break
         
         joints_dict[joint.name] = joint_dict
     return joints_dict, msg

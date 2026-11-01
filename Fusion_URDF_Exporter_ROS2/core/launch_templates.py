@@ -1,8 +1,7 @@
-display_launch = """from launch_ros.actions import Node
+display_launch = """# -*- coding: utf-8 -*-
+from launch_ros.actions import Node
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
-from launch.substitutions import LaunchConfiguration
-from launch.conditions import IfCondition, UnlessCondition
+from launch.actions import SetEnvironmentVariable
 import xacro
 import os
 from ament_index_python.packages import get_package_share_directory
@@ -11,18 +10,20 @@ from ament_index_python.packages import get_package_share_directory
 def generate_launch_description():
     share_dir = get_package_share_directory('%s')
 
-    xacro_file = os.path.join(share_dir, 'urdf', '%s.xacro')
+    urdf_dir = os.path.join(share_dir, 'urdf')
+    # 只选择包含 link 的主模型，不能误读 materials.xacro 等辅助宏。
+    xacro_candidates = [
+        os.path.join(urdf_dir, name) for name in os.listdir(urdf_dir)
+        if name.endswith('.xacro') and name != 'materials.xacro'
+    ]
+    xacro_file = next(
+        path for path in xacro_candidates
+        if '<link ' in open(path, encoding='utf-8').read()
+    )
     robot_description_config = xacro.process_file(xacro_file)
     robot_urdf = robot_description_config.toxml()
 
     rviz_config_file = os.path.join(share_dir, 'config', 'display.rviz')
-
-    gui_arg = DeclareLaunchArgument(
-        name='gui',
-        default_value='True'
-    )
-
-    show_gui = LaunchConfiguration('gui')
 
     robot_state_publisher_node = Node(
         package='robot_state_publisher',
@@ -33,18 +34,11 @@ def generate_launch_description():
         ]
     )
 
+    # 发布所有可动关节的零位状态，否则 robot_state_publisher 不会发布旋转关节 TF。
     joint_state_publisher_node = Node(
-        condition=UnlessCondition(show_gui),
         package='joint_state_publisher',
         executable='joint_state_publisher',
         name='joint_state_publisher'
-    )
-
-    joint_state_publisher_gui_node = Node(
-        condition=IfCondition(show_gui),
-        package='joint_state_publisher_gui',
-        executable='joint_state_publisher_gui',
-        name='joint_state_publisher_gui'
     )
 
     rviz_node = Node(
@@ -56,10 +50,14 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
-        gui_arg,
+        SetEnvironmentVariable('QT_QPA_PLATFORM', 'xcb'),
+        SetEnvironmentVariable('QT_X11_NO_MITSHM', '1'),
+        SetEnvironmentVariable('QT_XCB_GL_INTEGRATION', 'none'),
+        SetEnvironmentVariable('LIBGL_ALWAYS_SOFTWARE', '1'),
+        SetEnvironmentVariable('LIBGL_ALWAYS_INDIRECT', '0'),
+        SetEnvironmentVariable('MESA_LOADER_DRIVER_OVERRIDE', 'llvmpipe'),
         robot_state_publisher_node,
         joint_state_publisher_node,
-        joint_state_publisher_gui_node,
         rviz_node
     ])
 """
@@ -285,7 +283,8 @@ def generate_launch_description():
 """
 
 def get_display_launch_text(package_name, robot_name):
-    return display_launch % (package_name, robot_name)
+    # display_launch 只需要包名；模板中没有使用 robot_name 占位符。
+    return display_launch % package_name
 
 
 def get_gazebo_launch_text(package_name, robot_name):

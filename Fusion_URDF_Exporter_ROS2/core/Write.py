@@ -33,7 +33,7 @@ def write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict)
     In this function, links_xyz_dict is set for write_joint_tran_urdf.
     The origin of the coordinate of center_of_mass is the coordinate of the link
     """
-    with open(file_name, mode='a') as f:
+    with open(file_name, mode='a', encoding='utf-8', newline='') as f:
         # for base_link
         center_of_mass = inertial_dict['base_link']['center_of_mass']
         link = Link.Link(name='base_link', xyz=[0,0,0],
@@ -48,13 +48,17 @@ def write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict)
         # others
         for joint in joints_dict:
             name = joints_dict[joint]['child']
+            # 惯量中心由 Fusion 以装配世界坐标返回；这里必须减去 child
+            # occurrence 的世界原点，而不是减去相对 joint origin。
+            child_world_xyz = joints_dict[joint].get('child_world_xyz', joints_dict[joint]['xyz'])
             center_of_mass = \
-                [ i-j for i, j in zip(inertial_dict[name]['center_of_mass'], joints_dict[joint]['xyz'])]
+                [ i-j for i, j in zip(inertial_dict[name]['center_of_mass'], child_world_xyz)]
             link = Link.Link(name=name, xyz=joints_dict[joint]['xyz'],\
                 center_of_mass=center_of_mass,\
                 repo=repo, mass=inertial_dict[name]['mass'],\
                 inertia_tensor=inertial_dict[name]['inertia'])
-            links_xyz_dict[link.name] = link.xyz
+            # 保留世界坐标用于兼容旧的 joint origin 回退逻辑。
+            links_xyz_dict[link.name] = child_world_xyz
             link.make_link_xml()
             f.write(link.link_xml)
             f.write('\n')
@@ -77,7 +81,7 @@ def write_joint_urdf(joints_dict, repo, links_xyz_dict, file_name):
         urdf full path
     """
 
-    with open(file_name, mode='a') as f:
+    with open(file_name, mode='a', encoding='utf-8', newline='') as f:
         for j in joints_dict:
             parent = joints_dict[j]['parent']
             child = joints_dict[j]['child']
@@ -85,20 +89,27 @@ def write_joint_urdf(joints_dict, repo, links_xyz_dict, file_name):
             upper_limit = joints_dict[j]['upper_limit']
             lower_limit = joints_dict[j]['lower_limit']
             try:
-                xyz = [round(p-c, 6) for p, c in \
-                    zip(links_xyz_dict[parent], links_xyz_dict[child])]  # xyz = parent - child
+                xyz = joints_dict[j].get('joint_origin')
+                if xyz is None:
+                    xyz = [round(p-c, 6) for p, c in \
+                        zip(links_xyz_dict[parent], links_xyz_dict[child])]
             except KeyError as ke:
                 app = adsk.core.Application.get()
                 ui = app.userInterface
-                ui.messageBox("There seems to be an error with the connection between\n\n%s\nand\n%s\n\nCheck \
-whether the connections\nparent=component2=%s\nchild=component1=%s\nare correct or if you need \
-to swap component1<=>component2"
-                % (parent, child, parent, child), "Error!")
+                ui.messageBox(
+                    f"There seems to be an error with the connection between\n\n"
+                    f"{parent}\nand\n{child}\n\n"
+                    f"Check whether the connections\n"
+                    f"parent=component2={parent}\nchild=component1={child}\n"
+                    "are correct or if you need to swap component1<=>component2",
+                    "Error!"
+                )
                 quit()
 
             joint = Joint.Joint(name=j, joint_type = joint_type, xyz=xyz, \
             axis=joints_dict[j]['axis'], parent=parent, child=child, \
-            upper_limit=upper_limit, lower_limit=lower_limit)
+            upper_limit=upper_limit, lower_limit=lower_limit,
+            rpy=joints_dict[j].get('rpy', [0.0, 0.0, 0.0]))
             joint.make_joint_xml()
             joint.make_transmission_xml()
             f.write(joint.joint_xml)
@@ -114,7 +125,7 @@ def write_gazebo_endtag(file_name):
     file_name: str
         urdf full path
     """
-    with open(file_name, mode='a') as f:
+    with open(file_name, mode='a', encoding='utf-8', newline='') as f:
         f.write('</robot>\n')
 
 
@@ -124,7 +135,7 @@ def write_urdf(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_n
 
     file_name = save_dir + '/urdf/' + robot_name + '.xacro'  # the name of urdf file
     repo = package_name + '/meshes/'  # the repository of binary stl files
-    with open(file_name, mode='w') as f:
+    with open(file_name, mode='w', encoding='utf-8', newline='') as f:
         f.write('<?xml version="1.0" ?>\n')
         f.write('<robot name="{}" xmlns:xacro="http://www.ros.org/wiki/xacro">\n'.format(robot_name))
         f.write('\n')
@@ -145,7 +156,7 @@ def write_urdf_sim(joints_dict, links_xyz_dict, inertial_dict, package_name, rob
 
     file_name = save_dir + '/urdf/' + robot_name + '.xacro'  # the name of urdf file
     repo = package_name + '/meshes/'  # the repository of binary stl files
-    with open(file_name, mode='w') as f:
+    with open(file_name, mode='w', encoding='utf-8', newline='') as f:
         f.write('<?xml version="1.0" ?>\n')
         f.write('<robot name="{}" xmlns:xacro="http://www.ros.org/wiki/xacro">\n'.format(robot_name))
         f.write('\n')
@@ -166,7 +177,7 @@ def write_materials_xacro(joints_dict, links_xyz_dict, inertial_dict, package_na
     except: pass
 
     file_name = save_dir + '/urdf/materials.xacro'  # the name of urdf file
-    with open(file_name, mode='w') as f:
+    with open(file_name, mode='w', encoding='utf-8', newline='') as f:
         f.write('<?xml version="1.0" ?>\n')
         f.write('<robot name="{}" xmlns:xacro="http://www.ros.org/wiki/xacro" >\n'.format(robot_name))
         f.write('\n')
@@ -194,7 +205,7 @@ def write_transmissions_xacro(joints_dict, links_xyz_dict, inertial_dict, packag
     """
 
     file_name = save_dir + '/urdf/{}.trans'.format(robot_name)  # the name of urdf file
-    with open(file_name, mode='w') as f:
+    with open(file_name, mode='w', encoding='utf-8', newline='') as f:
         f.write('<?xml version="1.0" ?>\n')
         f.write('<robot name="{}" xmlns:xacro="http://www.ros.org/wiki/xacro" >\n'.format(robot_name))
         f.write('\n')
@@ -211,10 +222,14 @@ def write_transmissions_xacro(joints_dict, links_xyz_dict, inertial_dict, packag
             except KeyError as ke:
                 app = adsk.core.Application.get()
                 ui = app.userInterface
-                ui.messageBox("There seems to be an error with the connection between\n\n%s\nand\n%s\n\nCheck \
-whether the connections\nparent=component2=%s\nchild=component1=%s\nare correct or if you need \
-to swap component1<=>component2"
-                % (parent, child, parent, child), "Error!")
+                ui.messageBox(
+                    f"There seems to be an error with the connection between\n\n"
+                    f"{parent}\nand\n{child}\n\n"
+                    f"Check whether the connections\n"
+                    f"parent=component2={parent}\nchild=component1={child}\n"
+                    "are correct or if you need to swap component1<=>component2",
+                    "Error!"
+                )
                 quit()
 
             joint = Joint.Joint(name=j, joint_type = joint_type, xyz=xyz, \
@@ -246,7 +261,7 @@ def write_ros2control_xacro(joints_dict, links_xyz_dict, inertial_dict, package_
     """
 
     file_name = save_dir + '/urdf/{}.ros2control'.format(robot_name)  # the name of urdf file
-    with open(file_name, mode='w') as f:
+    with open(file_name, mode='w', encoding='utf-8', newline='') as f:
         f.write('<?xml version="1.0" ?>\n')
         f.write('<robot name="{}" xmlns:xacro="http://www.ros.org/wiki/xacro" >\n'.format(robot_name))
         f.write('\n')
@@ -264,10 +279,14 @@ def write_ros2control_xacro(joints_dict, links_xyz_dict, inertial_dict, package_
             except KeyError as ke:
                 app = adsk.core.Application.get()
                 ui = app.userInterface
-                ui.messageBox("There seems to be an error with the connection between\n\n%s\nand\n%s\n\nCheck \
-whether the connections\nparent=component2=%s\nchild=component1=%s\nare correct or if you need \
-to swap component1<=>component2"
-                % (parent, child, parent, child), "Error!")
+                ui.messageBox(
+                    f"There seems to be an error with the connection between\n\n"
+                    f"{parent}\nand\n{child}\n\n"
+                    f"Check whether the connections\n"
+                    f"parent=component2={parent}\nchild=component1={child}\n"
+                    "are correct or if you need to swap component1<=>component2",
+                    "Error!"
+                )
                 quit()
 
             joint = Joint.Joint(name=j, joint_type = joint_type, xyz=xyz, \
@@ -289,7 +308,7 @@ def write_gazebo_xacro(joints_dict, links_xyz_dict, inertial_dict, package_name,
     file_name = save_dir + '/urdf/' + robot_name + '.gazebo'  # the name of urdf file
     repo = robot_name + '/meshes/'  # the repository of binary stl files
     #repo = package_name + '/' + robot_name + '/bin_stl/'  # the repository of binary stl files
-    with open(file_name, mode='w') as f:
+    with open(file_name, mode='w', encoding='utf-8', newline='') as f:
         f.write('<?xml version="1.0" ?>\n')
         f.write('<robot name="{}" xmlns:xacro="http://www.ros.org/wiki/xacro" >\n'.format(robot_name))
         f.write('\n')
@@ -332,7 +351,7 @@ def write_gazebo_sim_xacro(joints_dict, links_xyz_dict, inertial_dict, package_n
     file_name = save_dir + '/urdf/' + robot_name + '.gazebo'  # the name of urdf file
     repo = robot_name + '/meshes/'  # the repository of binary stl files
     #repo = package_name + '/' + robot_name + '/bin_stl/'  # the repository of binary stl files
-    with open(file_name, mode='w') as f:
+    with open(file_name, mode='w', encoding='utf-8', newline='') as f:
         f.write('<?xml version="1.0" ?>\n')
         f.write('<robot name="{}" xmlns:xacro="http://www.ros.org/wiki/xacro" >\n'.format(robot_name))
         f.write('\n')
@@ -388,7 +407,8 @@ def write_display_launch(package_name, robot_name, save_dir):
     file_text = launch_templates.get_display_launch_text(package_name, robot_name)
 
     file_name = os.path.join(save_dir, 'launch', 'display.launch.py')
-    with open(file_name, mode='w') as f:
+    # ROS 2 在 WSL 中按 UTF-8 读取 Python 启动文件，不能使用 Windows 默认 GBK。
+    with open(file_name, mode='w', encoding='utf-8', newline='') as f:
         f.write(file_text)
 
 def write_gazebo_launch(package_name, robot_name, save_dir):
@@ -410,7 +430,7 @@ def write_gazebo_launch(package_name, robot_name, save_dir):
     file_text = launch_templates.get_gazebo_launch_text(package_name, robot_name)
 
     file_name = os.path.join(save_dir, 'launch', 'gazebo.launch.py')
-    with open(file_name, mode='w') as f:
+    with open(file_name, mode='w', encoding='utf-8', newline='') as f:
         f.write(file_text)
 
 
@@ -433,5 +453,5 @@ def write_gazebo_sim_launch(package_name, robot_name, save_dir):
     file_text = launch_templates.get_gazebo_sim_launch_text(package_name, robot_name)
 
     file_name = os.path.join(save_dir, 'launch', 'gazebo.launch.py')
-    with open(file_name, mode='w') as f:
+    with open(file_name, mode='w', encoding='utf-8', newline='') as f:
         f.write(file_text)

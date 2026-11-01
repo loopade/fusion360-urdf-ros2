@@ -43,7 +43,9 @@ def run(context):
 
         # set the names
         robot_name = root.name.split()[0]
-        package_name = robot_name + '_description'
+        # ROS 2 包名只能使用小写字母、数字和下划线；保留机器人名称用于 URDF，
+        # 包目录统一使用合法且稳定的 arm_description。
+        package_name = 'arm_description'
 
         # Show welcome message
         welcome_msg = ("Welcome to the Fusion 'Fusion 360 -> ROS 2 URDF Script' plugin.\n"
@@ -116,8 +118,9 @@ def run(context):
             utils.update_setup_cfg(save_dir, package_name)
             utils.update_package_xml(save_dir, package_name)
 
-            # Generate STl files
-            utils.copy_occs(root)
+            # 直接从原装配 occurrence 导出 STL。
+            # Assembly 设计不能把 Body 复制到新组件，旧版 copy_occs 会触发
+            # "Cannot copy a body into this component"；导出 STL 不需要复制 Body。
             utils.export_stl(design, save_dir, components)
 
             success_msg = 'Successfully created URDF file and launch file for Gazebo Harmonic'
@@ -163,8 +166,7 @@ def run(context):
             utils.update_setup_cfg(save_dir, package_name)
             utils.update_package_xml(save_dir, package_name)
 
-            # Generate STl files
-            utils.copy_occs(root)  
+            # 直接从原装配 occurrence 导出 STL，避免 Assembly 文档中的 Body 复制错误。
             utils.export_stl(design, save_dir, components)
             success_msg = 'Successfully created URDF file and launch file for Gazebo Classic'
             ui.messageBox(success_msg, title)

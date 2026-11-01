@@ -70,14 +70,26 @@ def export_stl(design, save_dir, components):
     try: os.mkdir(save_dir + '/meshes')
     except: pass
     scriptDir = save_dir + '/meshes'
+    # 删除本次导出前的旧 STL，避免旧文件与新的 occurrence 映射混在一起。
+    for old_name in os.listdir(scriptDir):
+        if old_name.lower().endswith('.stl'):
+            try:
+                os.remove(os.path.join(scriptDir, old_name))
+            except OSError:
+                pass
     # export the occurrence one by one in the component to a specified file
     for component in components:
         allOccus = component.allOccurrences
         for occ in allOccus:
             if 'old_component' not in occ.component.name:
                 try:
-                    print(occ.component.name)
-                    fileName = scriptDir + "/" + occ.component.name
+                    # URDF 的 link 使用 occurrence 名称（例如 _1、_2），
+                    # 因此 STL 也必须按 occurrence 命名，不能按共享 Component 命名。
+                    occurrence_name = re.sub('[ :()]', '_', occ.name)
+                    if occ.component.name == 'base_link':
+                        occurrence_name = 'base_link'
+                    print(occurrence_name)
+                    fileName = scriptDir + "/" + occurrence_name
                     # create stl exportOptions
                     stlExportOptions = exportMgr.createSTLExportOptions(occ, fileName)
                     stlExportOptions.sendToPrintUtility = False
