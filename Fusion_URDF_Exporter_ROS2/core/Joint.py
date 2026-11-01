@@ -10,7 +10,7 @@ from xml.etree.ElementTree import Element, SubElement
 from ..utils import utils
 
 class Joint:
-    def __init__(self, name, xyz, axis, parent, child, joint_type, upper_limit, lower_limit, rpy=None):
+    def __init__(self, name, xyz, axis, parent, child, joint_type, upper_limit, lower_limit, rpy=None, mimic=None):
         """
         Attributes
         ----------
@@ -42,6 +42,8 @@ class Joint:
         self.upper_limit = upper_limit  # for 'revolute' and 'prismatic'
         self.lower_limit = lower_limit  # for 'revolute' and 'prismatic'
         self.rpy = rpy or [0.0, 0.0, 0.0]
+        # mimic 保存 Fusion 运动链接生成的从动关节关系。
+        self.mimic = mimic
         
     def make_joint_xml(self):
         """
@@ -64,6 +66,11 @@ class Joint:
             limit = SubElement(joint, 'limit')
             limit.attrib = {'upper': str(self.upper_limit), 'lower': str(self.lower_limit),
                             'effort': '100', 'velocity': '100'}
+        if self.mimic:
+            mimic = SubElement(joint, 'mimic')
+            mimic.attrib = {'joint': self.mimic['joint'],
+                            'multiplier': str(self.mimic.get('multiplier', 1.0)),
+                            'offset': str(self.mimic.get('offset', 0.0))}
             
         self.joint_xml = "\n".join(utils.prettify(joint).split("\n")[1:])
 
@@ -100,7 +107,7 @@ class Joint:
         self.tran_xml = "\n".join(utils.prettify(tran).split("\n")[1:])
 
 
-def make_joints_dict(root, msg):
+def make_joints_dict(root, msg, motion_links=None):
     """
     joints_dict holds parent, axis and xyz informatino of the joints
     
@@ -125,6 +132,7 @@ def make_joints_dict(root, msg):
     'PinSlot', 'Planner', 'Ball']  # these are the names in urdf
 
     joints_dict = {}
+    fusion_joint_by_token = {}
 
     def relative_rpy(parent_occurrence, child_occurrence):
         """把 Fusion 父子 occurrence 的相对旋转转换为 URDF roll-pitch-yaw。"""
@@ -241,4 +249,66 @@ def make_joints_dict(root, msg):
             break
         
         joints_dict[joint.name] = joint_dict
+        token = getattr(joint, 'entityToken', None)
+        if token:
+            fusion_joint_by_token[token] = joint.name
+
+    # Fusion 的 MotionLink 表示两个关节之间的运动耦合。
+    # URDF 用 mimic 表示同一关系：jointTwo 跟随 jointOne。
+    if motion_links is None:
+        try:
+            motion_links = list(root.motionLinks)
+        except Exception:
+            # 某些 Fusion 版本把运动链接挂在 design，而不是 rootComponent；
+            # 当前导出入口若未提供该集合，保持普通关节导出兼容性。
+            motion_links = []
+    else:
+        try:
+            motion_links = list(motion_links)
+        except Exception:
+            motion_links = []
+
+    def motion_link_endpoint(link, *names):
+        for name in names:
+            try:
+                value = getattr(link, name)
+                if value is not None:
+                    return value
+            except Exception:
+                pass
+        return None
+
+    def resolve_fusion_joint(value):
+        if value is None:
+            return None
+        token = getattr(value, 'entityToken', None)
+        if token in fusion_joint_by_token:
+            return fusion_joint_by_token[token]
+        name = getattr(value, 'name', None)
+        if name in joints_dict:
+            return name
+        return None
+
+    for motion_link in motion_links:
+        source = motion_link_endpoint(
+            motion_link, 'jointOne', 'joint1', 'firstJoint', 'sourceJoint'
+        )
+        target = motion_link_endpoint(
+            motion_link, 'jointTwo', 'joint2', 'secondJoint', 'targetJoint'
+        )
+        source_name = resolve_fusion_joint(source)
+        target_name = resolve_fusion_joint(target)
+        if not source_name or not target_name or target_name == source_name:
+            continue
+        try:
+            multiplier = float(
+                motion_link_endpoint(motion_link, 'ratio', 'linkRatio', 'motionRatio')
+            )
+        except Exception:
+            multiplier = 1.0
+        joints_dict[target_name]['mimic'] = {
+            'joint': source_name,
+            'multiplier': round(multiplier, 6),
+            'offset': 0.0,
+        }
     return joints_dict, msg

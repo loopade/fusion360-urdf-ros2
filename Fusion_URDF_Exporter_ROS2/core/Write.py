@@ -109,7 +109,8 @@ def write_joint_urdf(joints_dict, repo, links_xyz_dict, file_name):
             joint = Joint.Joint(name=j, joint_type = joint_type, xyz=xyz, \
             axis=joints_dict[j]['axis'], parent=parent, child=child, \
             upper_limit=upper_limit, lower_limit=lower_limit,
-            rpy=joints_dict[j].get('rpy', [0.0, 0.0, 0.0]))
+            rpy=joints_dict[j].get('rpy', [0.0, 0.0, 0.0]),
+            mimic=joints_dict[j].get('mimic'))
             joint.make_joint_xml()
             joint.make_transmission_xml()
             f.write(joint.joint_xml)
@@ -235,7 +236,7 @@ def write_transmissions_xacro(joints_dict, links_xyz_dict, inertial_dict, packag
             joint = Joint.Joint(name=j, joint_type = joint_type, xyz=xyz, \
             axis=joints_dict[j]['axis'], parent=parent, child=child, \
             upper_limit=upper_limit, lower_limit=lower_limit)
-            if joint_type != 'fixed':
+            if joint_type != 'fixed' and not joints_dict[j].get('mimic'):
                 joint.make_transmission_xml()
                 f.write(joint.tran_xml)
                 f.write('\n')
