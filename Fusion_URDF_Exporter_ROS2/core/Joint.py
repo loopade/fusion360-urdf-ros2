@@ -216,7 +216,7 @@ def make_joints_dict(root, msg, motion_links=None):
         elif joint_type == 'fixed':
             pass
         
-        if joint.occurrenceTwo.component.name == 'base_link':
+        if joint.occurrenceTwo.component.name == utils.root_component_name():
             joint_dict['parent'] = 'base_link'
         else:
             joint_dict['parent'] = re.sub('[ :()]', '_', joint.occurrenceTwo.name)

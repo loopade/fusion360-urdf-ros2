@@ -6,12 +6,17 @@ Created on Sun May 12 19:15:34 2019
 """
 
 import adsk, adsk.core, adsk.fusion
-import os.path, re
+import os, os.path, re
 from xml.etree import ElementTree
 from xml.dom import minidom
 from shutil import copytree
 import fileinput
 import sys
+
+def root_component_name():
+    """Return the Fusion component name that maps to URDF base_link."""
+    return os.environ.get('FUSION_URDF_ROOT_COMPONENT', 'base_link')
+
 
 def copy_occs(root):
     """
@@ -86,7 +91,7 @@ def export_stl(design, save_dir, components):
                     # URDF 的 link 使用 occurrence 名称（例如 _1、_2），
                     # 因此 STL 也必须按 occurrence 命名，不能按共享 Component 命名。
                     occurrence_name = re.sub('[ :()]', '_', occ.name)
-                    if occ.component.name == 'base_link':
+                    if occ.component.name == root_component_name():
                         occurrence_name = 'base_link'
                     print(occurrence_name)
                     fileName = scriptDir + "/" + occurrence_name
