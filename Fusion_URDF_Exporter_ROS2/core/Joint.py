@@ -216,11 +216,10 @@ def make_joints_dict(root, msg, motion_links=None):
         elif joint_type == 'fixed':
             pass
         
-        if joint.occurrenceTwo.component.name == utils.root_component_name():
-            joint_dict['parent'] = 'base_link'
-        else:
-            joint_dict['parent'] = re.sub('[ :()]', '_', joint.occurrenceTwo.name)
-        joint_dict['child'] = re.sub('[ :()]', '_', joint.occurrenceOne.name)
+        joint_dict['parent'] = utils.urdf_link_name(
+            joint.occurrenceTwo.component.name, joint.occurrenceTwo.name)
+        joint_dict['child'] = utils.urdf_link_name(
+            joint.occurrenceOne.component.name, joint.occurrenceOne.name)
         
         
         # URDF 的 joint frame 必须放在 child link 的装配原点。
