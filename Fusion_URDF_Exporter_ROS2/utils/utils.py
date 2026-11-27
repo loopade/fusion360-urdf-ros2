@@ -18,39 +18,6 @@ def root_component_name():
     return os.environ.get('FUSION_URDF_ROOT_COMPONENT', 'base_link')
 
 
-def link_name_aliases():
-    """Fusion component name -> URDF link name.
-
-    Set FUSION_URDF_LINK_ALIASES to a JSON object, e.g.
-    '{"底盘":"base_link","base_link":"arm_base_link"}'.
-    """
-    raw = os.environ.get('FUSION_URDF_LINK_ALIASES', '')
-    if raw:
-        try:
-            import json
-            data = json.loads(raw)
-            if isinstance(data, dict):
-                return data
-        except (ValueError, TypeError):
-            pass
-    return {}
-
-
-def urdf_link_name(component_name, occurrence_name):
-    """Stable URDF link name for a Fusion occurrence.
-
-    Precedence: explicit alias > root component (base_link) > sanitized
-    occurrence name. Keeping this in one place makes link, joint and STL
-    names consistent.
-    """
-    aliases = link_name_aliases()
-    if component_name in aliases:
-        return aliases[component_name]
-    if component_name == root_component_name():
-        return 'base_link'
-    return re.sub('[ :()]', '_', occurrence_name)
-
-
 def copy_occs(root):
     """
     duplicate all the components
@@ -123,7 +90,9 @@ def export_stl(design, save_dir, components):
                 try:
                     # URDF 的 link 使用 occurrence 名称（例如 _1、_2），
                     # 因此 STL 也必须按 occurrence 命名，不能按共享 Component 命名。
-                    occurrence_name = urdf_link_name(occ.component.name, occ.name)
+                    occurrence_name = re.sub('[ :()]', '_', occ.name)
+                    if occ.component.name == root_component_name():
+                        occurrence_name = 'base_link'
                     print(occurrence_name)
                     fileName = scriptDir + "/" + occurrence_name
                     # create stl exportOptions
