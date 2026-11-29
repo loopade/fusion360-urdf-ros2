@@ -10,7 +10,7 @@ from xml.etree.ElementTree import Element, SubElement
 from . import Link, Joint, launch_templates
 from ..utils import utils
 
-def write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict):
+def write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict, appearance_dict=None):
     """
     Write links information into urdf "repo/file_name"
 
@@ -27,19 +27,29 @@ def write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict)
         urdf full path
     inertial_dict:
         information of the each inertial
+    appearance_dict: dict
+        {link name: {material, rgba, label}}，由 Appearance.make_appearance_dict 生成。
+        为空时退回旧的统一 silver 材质。
 
     Note
     ----------
     In this function, links_xyz_dict is set for write_joint_tran_urdf.
     The origin of the coordinate of center_of_mass is the coordinate of the link
     """
+    appearance_dict = appearance_dict or {}
+
+    def material_of(link_name):
+        entry = appearance_dict.get(link_name)
+        return entry['material'] if entry else 'silver'
+
     with open(file_name, mode='a', encoding='utf-8', newline='') as f:
         # for base_link
         center_of_mass = inertial_dict['base_link']['center_of_mass']
         link = Link.Link(name='base_link', xyz=[0,0,0],
             center_of_mass=center_of_mass, repo=repo,
             mass=inertial_dict['base_link']['mass'],
-            inertia_tensor=inertial_dict['base_link']['inertia'])
+            inertia_tensor=inertial_dict['base_link']['inertia'],
+            material=material_of('base_link'))
         links_xyz_dict[link.name] = link.xyz
         link.make_link_xml()
         f.write(link.link_xml)
@@ -48,17 +58,14 @@ def write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict)
         # others
         for joint in joints_dict:
             name = joints_dict[joint]['child']
-            # 惯量中心由 Fusion 以装配世界坐标返回；这里必须减去 child
-            # occurrence 的世界原点，而不是减去相对 joint origin。
-            child_world_xyz = joints_dict[joint].get('child_world_xyz', joints_dict[joint]['xyz'])
             center_of_mass = \
-                [ i-j for i, j in zip(inertial_dict[name]['center_of_mass'], child_world_xyz)]
+                [ i-j for i, j in zip(inertial_dict[name]['center_of_mass'], joints_dict[joint]['xyz'])]
             link = Link.Link(name=name, xyz=joints_dict[joint]['xyz'],\
                 center_of_mass=center_of_mass,\
                 repo=repo, mass=inertial_dict[name]['mass'],\
-                inertia_tensor=inertial_dict[name]['inertia'])
-            # 保留世界坐标用于兼容旧的 joint origin 回退逻辑。
-            links_xyz_dict[link.name] = child_world_xyz
+                inertia_tensor=inertial_dict[name]['inertia'],\
+                material=material_of(name))
+            links_xyz_dict[link.name] = link.xyz
             link.make_link_xml()
             f.write(link.link_xml)
             f.write('\n')
@@ -130,7 +137,7 @@ def write_gazebo_endtag(file_name):
         f.write('</robot>\n')
 
 
-def write_urdf(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir):
+def write_urdf(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir, appearance_dict=None):
     try: os.mkdir(save_dir + '/urdf')
     except: pass
 
@@ -147,11 +154,11 @@ def write_urdf(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_n
         f.write('<xacro:include filename="$(find {})/urdf/{}.gazebo" />'.format(package_name, robot_name))
         f.write('\n')
 
-    write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict)
+    write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict, appearance_dict)
     write_joint_urdf(joints_dict, repo, links_xyz_dict, file_name)
     write_gazebo_endtag(file_name)
 
-def write_urdf_sim(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir):
+def write_urdf_sim(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir, appearance_dict=None):
     try: os.mkdir(save_dir + '/urdf')
     except: pass
 
@@ -168,24 +175,37 @@ def write_urdf_sim(joints_dict, links_xyz_dict, inertial_dict, package_name, rob
         f.write('<xacro:include filename="$(find {})/urdf/{}.gazebo" />'.format(package_name, robot_name))
         f.write('\n')
 
-    write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict)
+    write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict, appearance_dict)
     write_joint_urdf(joints_dict, repo, links_xyz_dict, file_name)
     write_gazebo_endtag(file_name)
 
 
-def write_materials_xacro(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir):
+def write_materials_xacro(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir, appearance_dict=None):
     try: os.mkdir(save_dir + '/urdf')
     except: pass
+
+    # 每个 link 一个材质，按颜色去重后统一写进 materials.xacro。
+    materials = {}
+    for entry in (appearance_dict or {}).values():
+        materials.setdefault(entry['material'], entry)
+    if not materials:
+        materials['silver'] = {'rgba': (0.700, 0.700, 0.700, 1.000), 'label': 'silver'}
 
     file_name = save_dir + '/urdf/materials.xacro'  # the name of urdf file
     with open(file_name, mode='w', encoding='utf-8', newline='') as f:
         f.write('<?xml version="1.0" ?>\n')
         f.write('<robot name="{}" xmlns:xacro="http://www.ros.org/wiki/xacro" >\n'.format(robot_name))
         f.write('\n')
-        f.write('<material name="silver">\n')
-        f.write('  <color rgba="0.700 0.700 0.700 1.000"/>\n')
-        f.write('</material>\n')
-        f.write('\n')
+        for name in sorted(materials):
+            entry = materials[name]
+            rgba = entry['rgba']
+            # XML 注释里不能出现 "--"；外观名可能带连字符，做一次替换。
+            label = (entry.get('label') or name).replace('--', '-')
+            f.write('<!-- {} -->\n'.format(label))
+            f.write('<material name="{}">\n'.format(name))
+            f.write('  <color rgba="{:.6f} {:.6f} {:.6f} {:.6f}"/>\n'.format(*rgba))
+            f.write('</material>\n')
+            f.write('\n')
         f.write('</robot>\n')
 
 def write_transmissions_xacro(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir):
@@ -236,7 +256,7 @@ def write_transmissions_xacro(joints_dict, links_xyz_dict, inertial_dict, packag
             joint = Joint.Joint(name=j, joint_type = joint_type, xyz=xyz, \
             axis=joints_dict[j]['axis'], parent=parent, child=child, \
             upper_limit=upper_limit, lower_limit=lower_limit)
-            if joint_type != 'fixed' and not joints_dict[j].get('mimic'):
+            if joint_type != 'fixed':
                 joint.make_transmission_xml()
                 f.write(joint.tran_xml)
                 f.write('\n')

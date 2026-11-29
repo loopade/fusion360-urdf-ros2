@@ -42,8 +42,7 @@ class Joint:
         self.upper_limit = upper_limit  # for 'revolute' and 'prismatic'
         self.lower_limit = lower_limit  # for 'revolute' and 'prismatic'
         self.rpy = rpy or [0.0, 0.0, 0.0]
-        # mimic 保存 Fusion 运动链接生成的从动关节关系。
-        self.mimic = mimic
+        self.mimic = mimic  # {'joint': str, 'multiplier': float, 'offset': float} 或 None
         
     def make_joint_xml(self):
         """
@@ -68,8 +67,8 @@ class Joint:
                             'effort': '100', 'velocity': '100'}
         if self.mimic:
             mimic = SubElement(joint, 'mimic')
-            mimic.attrib = {'joint': self.mimic['joint'],
-                            'multiplier': str(self.mimic.get('multiplier', 1.0)),
+            mimic.attrib = {'joint': str(self.mimic['joint']),
+                            'multiplier': str(self.mimic['multiplier']),
                             'offset': str(self.mimic.get('offset', 0.0))}
             
         self.joint_xml = "\n".join(utils.prettify(joint).split("\n")[1:])
@@ -118,6 +117,9 @@ def make_joints_dict(root, msg, motion_links=None):
         Root component
     msg: str
         Tell the status
+    motion_links: adsk.core.ObjectCollection
+        装配里的 Motion Link 集合；传入后会为未被 ``*_slave`` 命名规则
+        覆盖的从动关节补充 mimic。
         
     Returns
     ----------
@@ -132,7 +134,8 @@ def make_joints_dict(root, msg, motion_links=None):
     'PinSlot', 'Planner', 'Ball']  # these are the names in urdf
 
     joints_dict = {}
-    fusion_joint_by_token = {}
+    # joint 名 -> entityToken，供后面把 Motion Link 的两端解析回 joint 名。
+    joint_token = {}
 
     def relative_rpy(parent_occurrence, child_occurrence):
         """把 Fusion 父子 occurrence 的相对旋转转换为 URDF roll-pitch-yaw。"""
@@ -143,16 +146,45 @@ def make_joints_dict(root, msg, motion_links=None):
             pr = [[pm[0], pm[1], pm[2]], [pm[4], pm[5], pm[6]], [pm[8], pm[9], pm[10]]]
             cr = [[cm[0], cm[1], cm[2]], [cm[4], cm[5], cm[6]], [cm[8], cm[9], cm[10]]]
             rr = [[sum(pr[k][i] * cr[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+            def matrix_of(rpy):
+                r_, p_, y_ = rpy
+                cr_, sr_ = math.cos(r_), math.sin(r_)
+                cp_, sp_ = math.cos(p_), math.sin(p_)
+                cy_, sy_ = math.cos(y_), math.sin(y_)
+                return [[cy_ * cp_, cy_ * sp_ * sr_ - sy_ * cr_, cy_ * sp_ * cr_ + sy_ * sr_],
+                        [sy_ * cp_, sy_ * sp_ * sr_ + cy_ * cr_, sy_ * sp_ * cr_ - cy_ * sr_],
+                        [-sp_, cp_ * sr_, cp_ * cr_]]
+
+            def residual(cand):
+                cand_m = matrix_of(cand)
+                return sum((cand_m[i][j] - rr[i][j]) ** 2 for i in range(3) for j in range(3))
+
             pitch = math.asin(max(-1.0, min(1.0, -rr[2][0])))
-            if abs(math.cos(pitch)) > 1e-8:
-                roll = math.atan2(rr[2][1], rr[2][2])
-                yaw = math.atan2(rr[1][0], rr[0][0])
-            else:
-                roll = 0.0
-                yaw = math.atan2(-rr[0][1], rr[1][1])
-            return [round(roll, 6), round(pitch, 6), round(yaw, 6)]
+            # 常规 ZYX 分解。pitch=±90° 时 roll 与 yaw 不唯一，atan2 会把矩阵里的
+            # 1e-15 级噪声放大成任意角（例如把 Ry(-90) 解成 (-88.7, -90, -88.2)），
+            # 所以同时给一个 roll=0 的退化候选，取重建误差更小的那个。
+            cands = []
+            if abs(math.cos(pitch)) > 1e-9:
+                cands.append([math.atan2(rr[2][1], rr[2][2]), pitch, math.atan2(rr[1][0], rr[0][0])])
+            cands.append([0.0, pitch, math.atan2(-rr[0][1], rr[1][1])])
+            best = min(cands, key=residual)
+            return [round(best[0], 6), round(best[1], 6), round(best[2], 6)]
         except Exception:
             return [0.0, 0.0, 0.0]
+
+    def axis_in_child(joint, world_axis):
+        """Fusion 的 rotationAxisVector / slideDirectionVector 是模型空间方向，
+        而 URDF 的 <axis> 必须写在子连杆坐标系里。实测七个关节全部等于世界轴，
+        不转换会让关节绕错误的方向转（子件姿态不为单位阵时必然错）。"""
+        try:
+            a = joint.occurrenceOne.transform.asArray()
+            R = [[a[0], a[1], a[2]], [a[4], a[5], a[6]], [a[8], a[9], a[10]]]
+            local = [sum(R[k][i] * world_axis[k] for k in range(3)) for i in range(3)]
+            norm = math.sqrt(sum(v * v for v in local)) or 1.0
+            return [v / norm for v in local]
+        except Exception:
+            return list(world_axis)
 
     # 同时读取普通 Joint 和 AsBuiltJoint；原版只读 root.joints，会漏掉固定关系。
     joints = []
@@ -176,6 +208,8 @@ def make_joints_dict(root, msg, motion_links=None):
         
         # swhich by the type of the joint
         joint_dict['axis'] = [0, 0, 0]
+        joint_dict['axis_world'] = None
+        joint_dict['mimic'] = None
         joint_dict['upper_limit'] = 0.0
         joint_dict['lower_limit'] = 0.0
         joint_dict['rpy'] = relative_rpy(joint.occurrenceTwo, joint.occurrenceOne)
@@ -183,8 +217,9 @@ def make_joints_dict(root, msg, motion_links=None):
         
         # support  "Revolute", "Rigid" and "Slider"
         if joint_type == 'revolute':
-            joint_dict['axis'] = [round(i, 6) for i in \
-                joint.jointMotion.rotationAxisVector.asArray()] ## In Fusion, exported axis is normalized.
+            world_axis = joint.jointMotion.rotationAxisVector.asArray()
+            joint_dict['axis_world'] = [round(i, 6) for i in world_axis]
+            joint_dict['axis'] = [round(i, 6) for i in axis_in_child(joint, world_axis)] ## In Fusion, exported axis is normalized.
             max_enabled = joint.jointMotion.rotationLimits.isMaximumValueEnabled
             min_enabled = joint.jointMotion.rotationLimits.isMinimumValueEnabled            
             if max_enabled and min_enabled:  
@@ -200,8 +235,9 @@ def make_joints_dict(root, msg, motion_links=None):
                 joint_dict['type'] = 'continuous'
                 
         elif joint_type == 'prismatic':
-            joint_dict['axis'] = [round(i, 6) for i in \
-                joint.jointMotion.slideDirectionVector.asArray()]  # Also normalized
+            world_axis = joint.jointMotion.slideDirectionVector.asArray()
+            joint_dict['axis_world'] = [round(i, 6) for i in world_axis]
+            joint_dict['axis'] = [round(i, 6) for i in axis_in_child(joint, world_axis)]  # Also normalized
             max_enabled = joint.jointMotion.slideLimits.isMaximumValueEnabled
             min_enabled = joint.jointMotion.slideLimits.isMinimumValueEnabled            
             if max_enabled and min_enabled:  
@@ -223,44 +259,145 @@ def make_joints_dict(root, msg, motion_links=None):
         joint_dict['child'] = re.sub('[ :()]', '_', joint.occurrenceOne.name)
         
         
-        # URDF 的 joint frame 必须放在 child link 的装配原点。
-        # Fusion 的 geometryOrOriginTwo 是“选取的关节几何点”，它可以与
-        # child component 的原点相差很远（夹爪就是这种情况）。直接使用它
-        # 会让整个 link 偏移。这里统一使用父、子 occurrence 原点的相对变换。
+        #There seem to be a problem with geometryOrOriginTwo. To calcualte the correct orogin of the generated stl files following approach was used.
+        #https://forums.autodesk.com/t5/fusion-360-api-and-scripts/difference-of-geometryororiginone-and-geometryororiginonetwo/m-p/9837767
+        #Thanks to Masaki Yamamoto!
+        
+        # Coordinate transformation by matrix
+        # M: 4x4 transformation matrix
+        # a: 3D vector
+        def trans(M, a):
+            ex = [M[0],M[4],M[8]]
+            ey = [M[1],M[5],M[9]]
+            ez = [M[2],M[6],M[10]]
+            oo = [M[3],M[7],M[11]]
+            b = [0, 0, 0]
+            for i in range(3):
+                b[i] = a[0]*ex[i]+a[1]*ey[i]+a[2]*ez[i]+oo[i]
+            return(b)
+
+
+        # Returns True if two arrays are element-wise equal within a tolerance
+        def allclose(v1, v2, tol=1e-6):
+            return( max([abs(a-b) for a,b in zip(v1, v2)]) < tol )
+
+        try:
+            xyz_from_one_to_joint = joint.geometryOrOriginOne.origin.asArray() # Relative Joint pos
+            xyz_from_two_to_joint = joint.geometryOrOriginTwo.origin.asArray() # Relative Joint pos
+            xyz_of_one            = joint.occurrenceOne.transform.translation.asArray() # Link origin
+            xyz_of_two            = joint.occurrenceTwo.transform.translation.asArray() # Link origin
+            M_two = joint.occurrenceTwo.transform.asArray() # Matrix as a 16 element array.
+
+        # Compose joint position
+            case1 = allclose(xyz_from_two_to_joint, xyz_from_one_to_joint)
+            case2 = allclose(xyz_from_two_to_joint, xyz_of_one)
+            if case1 or case2:
+                xyz_of_joint = xyz_from_two_to_joint
+            else:
+                xyz_of_joint = trans(M_two, xyz_from_two_to_joint)
+
+
+            joint_dict['xyz'] = [round(i / 100.0, 6) for i in xyz_of_joint]  # converted to meter
+
+        except:
+            try:
+                if type(joint.geometryOrOriginTwo)==adsk.fusion.JointOrigin:
+                    data = joint.geometryOrOriginTwo.geometry.origin.asArray()
+                else:
+                    data = joint.geometryOrOriginTwo.origin.asArray()
+                joint_dict['xyz'] = [round(i / 100.0, 6) for i in data]  # converted to meter
+            except:
+                # AsBuiltJoint 没有 geometryOrOriginOne/Two。
+                # 刚性 As-Built 不需要运动轴，使用子组件装配变换的位置作为固定关节原点。
+                try:
+                    if joint.jointMotion.jointType != joint_type_list.index('fixed'):
+                        msg = (joint.name + " is an AsBuiltJoint with unsupported motion type; "
+                               "convert it to a normal Joint before exporting.")
+                        break
+                    data = joint.occurrenceOne.transform.translation.asArray()
+                    joint_dict['xyz'] = [round(i / 100.0, 6) for i in data]
+                except Exception:
+                    msg = (joint.name + " doesn't have a readable joint origin. "
+                           "Please recreate it as a normal Joint and run again.")
+                    break
+
+        # Fusion 的 occurrence 变换是装配中的绝对位置，直接保存 child 的绝对坐标。
+        # Link.py 会为内部 link 坐标取负，Write.py 再计算 parent_xyz - child_xyz，
+        # 最终得到 URDF 需要的 child - parent 相对位移。
+        # 这也统一修复普通 Joint 与 AsBuiltJoint 的坐标差异。
         try:
             child_world = joint.occurrenceOne.transform.translation.asArray()
-            parent_world = joint.occurrenceTwo.transform.translation.asArray()
-            parent_matrix = joint.occurrenceTwo.transform.asArray()
-            delta = [child_world[i] - parent_world[i] for i in range(3)]
+            joint_dict['xyz'] = [round(value / 100.0, 6) for value in child_world]
+        except Exception:
+            msg = joint.name + " doesn't have a readable occurrence transform."
+            break
 
-            # Fusion 的旋转矩阵按行读取；R_parent^T * delta 把世界位移
-            # 转到 parent link 坐标系。单位从 cm 转成 URDF 使用的 m。
+        # URDF 的 link 原点必须与 STL 的坐标系一致。STL 由 occurrence 本地坐标导出，
+        # 所以这里用 child occurrence 的原点，而不是 joint origin（约束点，可能落在
+        # 构件上任意位置）。用 joint origin 会让每段 link 相对自己的 mesh 错位。
+        try:
+            joint_world = joint.occurrenceOne.transform.translation.asArray()
+            parent_world = joint.occurrenceTwo.transform.translation.asArray()
+            matrix = joint.occurrenceTwo.transform.asArray()
+            delta = [joint_world[i] - parent_world[i] for i in range(3)]
+            # Fusion 矩阵的旋转块按列存储，转置后把世界向量转换到父坐标系。
             local = [
-                parent_matrix[0] * delta[0] + parent_matrix[4] * delta[1] + parent_matrix[8] * delta[2],
-                parent_matrix[1] * delta[0] + parent_matrix[5] * delta[1] + parent_matrix[9] * delta[2],
-                parent_matrix[2] * delta[0] + parent_matrix[6] * delta[1] + parent_matrix[10] * delta[2],
+                matrix[0] * delta[0] + matrix[4] * delta[1] + matrix[8] * delta[2],
+                matrix[1] * delta[0] + matrix[5] * delta[1] + matrix[9] * delta[2],
+                matrix[2] * delta[0] + matrix[6] * delta[1] + matrix[10] * delta[2],
             ]
             joint_dict['joint_origin'] = [round(value / 100.0, 6) for value in local]
-            # 惯量中心仍然以装配世界坐标计算，不能复用相对 joint origin。
-            joint_dict['child_world_xyz'] = [round(value / 100.0, 6) for value in child_world]
-            joint_dict['xyz'] = joint_dict['joint_origin']
         except Exception:
-            msg = joint.name + " doesn't have a readable parent/child occurrence transform."
-            break
+            # AsBuiltJoint 没有关节原点，用父子 occurrence 的相对位置作为固定原点。
+            try:
+                child_world = joint.occurrenceOne.transform.translation.asArray()
+                parent_world = joint.occurrenceTwo.transform.translation.asArray()
+                matrix = joint.occurrenceTwo.transform.asArray()
+                delta = [child_world[i] - parent_world[i] for i in range(3)]
+                local = [
+                    matrix[0] * delta[0] + matrix[4] * delta[1] + matrix[8] * delta[2],
+                    matrix[1] * delta[0] + matrix[5] * delta[1] + matrix[9] * delta[2],
+                    matrix[2] * delta[0] + matrix[6] * delta[1] + matrix[10] * delta[2],
+                ]
+                joint_dict['joint_origin'] = [round(value / 100.0, 6) for value in local]
+            except Exception:
+                msg = joint.name + " doesn't have a readable joint origin."
+                break
         
         joints_dict[joint.name] = joint_dict
-        token = getattr(joint, 'entityToken', None)
-        if token:
-            fusion_joint_by_token[token] = joint.name
+        joint_token[joint.name] = getattr(joint, 'entityToken', None)
 
-    # Fusion 的 MotionLink 表示两个关节之间的运动耦合。
-    # URDF 用 mimic 表示同一关系：jointTwo 跟随 jointOne。
+    # 从动关节自动生成 <mimic>：名字以 _slave 结尾的关节跟随去掉后缀的主关节。
+    # 倍率符号由两轴在模型空间的方向决定——啮合齿轮必然反向转：
+    # 主从世界轴同向时，相同角度会让两者同向转，必须取 -1 才能反向；
+    # 反向时取 +1。斜交（锥齿轮）无法只凭几何判定，默认 -1 交由实物核对。
+    for name in list(joints_dict):
+        jd = joints_dict[name]
+        if not name.endswith('_slave'):
+            continue
+        master = name[:-len('_slave')]
+        md = joints_dict.get(master)
+        if md is None:
+            continue
+        aw, mw = jd.get('axis_world'), md.get('axis_world')
+        if not aw or not mw:
+            continue
+        dot = sum(a * b for a, b in zip(aw, mw))
+        if abs(dot) < 0.999:
+            print('[warn] %s 与 %s 的轴不正交也不平行（点积 %.3f），倍率按 -1 生成，请核对' % (
+                name, master, dot))
+        jd['mimic'] = {'joint': master,
+                       'multiplier': -1.0 if dot >= 0 else 1.0,
+                       'offset': 0.0}
+
+    # 补充：Fusion Motion Link 是显式声明的运动耦合，比命名约定更权威。
+    # 只填补上一步没覆盖到的关节（``*_slave`` 已判定的保持不变），
+    # 避免两套规则互相覆盖。
     if motion_links is None:
         try:
             motion_links = list(root.motionLinks)
         except Exception:
-            # 某些 Fusion 版本把运动链接挂在 design，而不是 rootComponent；
-            # 当前导出入口若未提供该集合，保持普通关节导出兼容性。
+            # 某些 Fusion 版本把运动链接挂在 design 而不是 rootComponent。
             motion_links = []
     else:
         try:
@@ -268,42 +405,41 @@ def make_joints_dict(root, msg, motion_links=None):
         except Exception:
             motion_links = []
 
-    def motion_link_endpoint(link, *names):
-        for name in names:
+    joint_name_by_token = {}
+    for name in joints_dict:
+        token = joint_token.get(name)
+        if token:
+            joint_name_by_token[token] = name
+
+    def _endpoint(link, *names):
+        for attr in names:
             try:
-                value = getattr(link, name)
+                value = getattr(link, attr)
                 if value is not None:
                     return value
             except Exception:
                 pass
         return None
 
-    def resolve_fusion_joint(value):
+    def _resolve(value):
         if value is None:
             return None
         token = getattr(value, 'entityToken', None)
-        if token in fusion_joint_by_token:
-            return fusion_joint_by_token[token]
+        if token in joint_name_by_token:
+            return joint_name_by_token[token]
         name = getattr(value, 'name', None)
-        if name in joints_dict:
-            return name
-        return None
+        return name if name in joints_dict else None
 
     for motion_link in motion_links:
-        source = motion_link_endpoint(
-            motion_link, 'jointOne', 'joint1', 'firstJoint', 'sourceJoint'
-        )
-        target = motion_link_endpoint(
-            motion_link, 'jointTwo', 'joint2', 'secondJoint', 'targetJoint'
-        )
-        source_name = resolve_fusion_joint(source)
-        target_name = resolve_fusion_joint(target)
+        source = _endpoint(motion_link, 'jointOne', 'joint1', 'firstJoint', 'sourceJoint')
+        target = _endpoint(motion_link, 'jointTwo', 'joint2', 'secondJoint', 'targetJoint')
+        source_name, target_name = _resolve(source), _resolve(target)
         if not source_name or not target_name or target_name == source_name:
             continue
+        if joints_dict[target_name].get('mimic'):
+            continue
         try:
-            multiplier = float(
-                motion_link_endpoint(motion_link, 'ratio', 'linkRatio', 'motionRatio')
-            )
+            multiplier = float(_endpoint(motion_link, 'ratio', 'linkRatio', 'motionRatio'))
         except Exception:
             multiplier = 1.0
         joints_dict[target_name]['mimic'] = {
@@ -311,4 +447,7 @@ def make_joints_dict(root, msg, motion_links=None):
             'multiplier': round(multiplier, 6),
             'offset': 0.0,
         }
+        print('[info] Motion Link: %s 跟随 %s，倍率 %.6f' % (
+            target_name, source_name, multiplier))
+
     return joints_dict, msg

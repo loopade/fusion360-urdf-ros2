@@ -7,6 +7,7 @@
    - [Features](#features)  
    - [System Requirements](#system-requirements)  
 3. [Installation](#installation)  
+   - [开发与部署：只改仓库，不要改 Fusion 目录](#开发与部署只改仓库不要改-fusion-目录)  
 4. [Important Design Practices](#important-design-practices)  
 5. [Usage](#usage)  
    - [Start Modeling a Sample Robot](#start-modeling-a-sample-robot)  
@@ -100,6 +101,26 @@ After selecting the folder, it will show the new script as *Fusion_URDF_Exporter
 The installation is successfull if you are seeing the script under *My Scripts*.
 
 After installing the script, let's dive into some important design practices we have to do to make the script work.
+
+### 开发与部署：只改仓库，不要改 Fusion 目录
+
+Fusion 实际执行的是 `%APPDATA%\Autodesk\Autodesk Fusion 360\API\Scripts\Fusion_URDF_Exporter_ROS2`，
+而**该目录由本仓库生成，不是源码**。修改流程固定为两条命令：
+
+```powershell
+# 1. 改仓库（A:\Develop\fusion360-urdf-ros2\Fusion_URDF_Exporter_ROS2\...）
+# 2. 部署到 Fusion（脚本会先删除目标目录再整目录复制）
+cd A:\Develop\fusion360-urdf-ros2
+powershell -ExecutionPolicy Bypass -File .\InstallURDFExporter.ps1
+```
+
+规则：
+
+* 任何修改只提交到本仓库，**永远不要直接编辑 `%APPDATA%` 下的那份**——否则两边分叉，
+  下次部署会把改动覆盖掉，而 git 里也查不到历史。
+* 部署后两边内容一致（换行符可能因 `core.autocrlf` 不同，不影响运行）。
+* Fusion 进程会缓存已导入的模块，改完**重启 Fusion**（或清 `sys.modules` 中的
+  `Fusion_URDF_Exporter_ROS2*`）才会生效。
 
 ## Important Design Practices 
 
