@@ -18,6 +18,138 @@ def root_component_name():
     return os.environ.get('FUSION_URDF_ROOT_COMPONENT', 'base_link')
 
 
+def sanitize_occ_name(name):
+    """ occurrence 名/路径 -> URDF link 名；`+` 是嵌套装配路径分隔符。 """
+    return re.sub(r'[ :()+]', '_', name)
+
+
+def link_name_of(occ):
+    """统一生成 link 名。顶层 occurrence 的名字保持不变；嵌套 occurrence 用
+    fullPathName（如 `astra云台:1+云台底座:1`）区分，避免不同子装配里的同名
+    零件互相覆盖。"""
+    try:
+        path = occ.fullPathName
+    except Exception:
+        path = occ.name
+    if '+' not in path and occ.component.name == root_component_name():
+        return 'base_link'
+    return sanitize_occ_name(path)
+
+
+# URDF 的 base_link 坐标系固定为单位阵，但 Fusion 里 base_link occurrence 自身
+# 可能带旋转/平移（用户重新整理装配时会发生）。所有 occurrence 的 transform
+# 都要先左乘 base_link 变换的逆，才能和 URDF 的根坐标系对齐。
+_REFERENCE_BASE = {}
+
+
+def set_reference_base(root):
+    """缓存当前装配的 base_link occurrence 变换，供 world_matrix 归一化。"""
+    key = getattr(root, 'entityToken', None) or str(id(root))
+    if key in _REFERENCE_BASE:
+        return
+    base = None
+    for occ in root.allOccurrences:
+        if occ.component.name == root_component_name():
+            base = occ
+            break
+    if base is None:
+        _REFERENCE_BASE[key] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+        return
+    try:
+        _REFERENCE_BASE[key] = base.transform.asArray()
+    except Exception:
+        _REFERENCE_BASE[key] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+
+
+def point_to_base(p, root):
+    """把根装配坐标系里的点（cm）转到 base_link 坐标系。"""
+    key = getattr(root, 'entityToken', None) or str(id(root))
+    B = _REFERENCE_BASE.get(key)
+    if B is None:
+        return list(p)
+    R = [[B[0], B[1], B[2]], [B[4], B[5], B[6]], [B[8], B[9], B[10]]]
+    d = [p[i] - B[3 if i == 0 else 7 if i == 1 else 11] for i in range(3)]
+    return [sum(R[k][i] * d[k] for k in range(3)) for i in range(3)]
+
+
+def inertia_to_base(moment, root):
+    """[ixx,iyy,izz,ixy,iyz,ixz] 从根装配坐标系转到 base_link 坐标系。"""
+    key = getattr(root, 'entityToken', None) or str(id(root))
+    B = _REFERENCE_BASE.get(key)
+    if B is None:
+        return list(moment)
+    R = [[B[0], B[1], B[2]], [B[4], B[5], B[6]], [B[8], B[9], B[10]]]
+    I = [[moment[0], moment[3], moment[5]],
+         [moment[3], moment[1], moment[4]],
+         [moment[5], moment[4], moment[2]]]
+    # v_base = R^T v_root  =>  I_base = R^T I_root R
+    N = [[sum(R[k][i] * sum(I[k][m] * R[m][j] for m in range(3)) for k in range(3))
+          for j in range(3)] for i in range(3)]
+    return [N[0][0], N[1][1], N[2][2], N[0][1], N[1][2], N[0][2]]
+
+
+def vector_to_base(v, root):
+    """把根装配坐标系里的方向转到 base_link 坐标系（只转旋转，不平移）。"""
+    key = getattr(root, 'entityToken', None) or str(id(root))
+    B = _REFERENCE_BASE.get(key)
+    if B is None:
+        return list(v)
+    R = [[B[0], B[1], B[2]], [B[4], B[5], B[6]], [B[8], B[9], B[10]]]
+    return [sum(R[k][i] * v[k] for k in range(3)) for i in range(3)]
+
+
+def _to_array(M):
+    """Fusion 矩阵 16 数组 -> 4x4 列表（行主序）。"""
+    return [[M[4 * i + j] for j in range(4)] for i in range(4)]
+
+
+def _from_array(A):
+    return [A[i][j] for i in range(4) for j in range(4)]
+
+
+def world_matrix(occ):
+    """返回 occurrence 相对于 base_link occurrence 的 4x4 矩阵（cm）。
+
+    必须传 root.allOccurrences 里的 occurrence：关节上下文里的 transform 是
+    相对子装配的。`transform2` 是全局坐标，也不用。
+    """
+    try:
+        M = occ.transform.asArray()
+    except Exception:
+        M = occ.transform2.asArray()
+    key = None
+    try:
+        root = occ.component.parentDesign.rootComponent
+        key = getattr(root, 'entityToken', None) or str(id(root))
+    except Exception:
+        pass
+    B = _REFERENCE_BASE.get(key)
+    if B is None:
+        return M
+    A, C = _to_array(B), _to_array(M)
+    # 刚体变换的逆：R^T 与 -R^T*t
+    d = [C[i][3] - A[i][3] for i in range(3)]
+    Rrel = [[sum(A[k][i] * C[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+    trel = [sum(A[k][i] * d[k] for k in range(3)) for i in range(3)]
+    out = [[1.0 if i == j else 0.0 for j in range(4)] for i in range(4)]
+    for i in range(3):
+        for j in range(3):
+            out[i][j] = Rrel[i][j]
+        out[i][3] = trel[i]
+    return _from_array(out)
+
+
+def root_occurrence_of_component(root, component):
+    """找到某组件在根装配中的 occurrence，用来把嵌套关节的局部路径补成全路径。"""
+    for occ in root.allOccurrences:
+        if occ.component == component:
+            return occ
+    for occ in root.allOccurrences:
+        if occ.component.name == component.name:
+            return occ
+    return None
+
+
 def copy_occs(root):
     """
     duplicate all the components
@@ -82,28 +214,27 @@ def export_stl(design, save_dir, components):
                 os.remove(os.path.join(scriptDir, old_name))
             except OSError:
                 pass
-    # export the occurrence one by one in the component to a specified file
-    for component in components:
-        allOccus = component.allOccurrences
-        for occ in allOccus:
-            if 'old_component' not in occ.component.name:
-                try:
-                    # URDF 的 link 使用 occurrence 名称（例如 _1、_2），
-                    # 因此 STL 也必须按 occurrence 命名，不能按共享 Component 命名。
-                    occurrence_name = re.sub('[ :()]', '_', occ.name)
-                    if occ.component.name == root_component_name():
-                        occurrence_name = 'base_link'
-                    print(occurrence_name)
-                    fileName = scriptDir + "/" + occurrence_name
-                    # create stl exportOptions
-                    stlExportOptions = exportMgr.createSTLExportOptions(occ, fileName)
-                    stlExportOptions.sendToPrintUtility = False
-                    stlExportOptions.isBinaryFormat = True
-                    # options are .MeshRefinementLow .MeshRefinementMedium .MeshRefinementHigh
-                    stlExportOptions.meshRefinement = adsk.fusion.MeshRefinementSettings.MeshRefinementLow
-                    exportMgr.execute(stlExportOptions)
-                except:
-                    print('Component ' + occ.component.name + 'has something wrong.')
+    # 直接遍历根装配的全部 occurrence（含嵌套子装配），每个 occurrence 只导出一次。
+    # 旧版按 allComponents x allOccurrences 遍历会把嵌套件重复导出并互相覆盖。
+    for occ in design.rootComponent.allOccurrences:
+        if 'old_component' in occ.component.name:
+            continue
+        try:
+            if occ.bRepBodies.count == 0:
+                continue
+            # 文件名必须与 URDF 的 link 名一致，嵌套件用完整路径名区分。
+            occurrence_name = link_name_of(occ)
+            print(occurrence_name)
+            fileName = scriptDir + "/" + occurrence_name
+            # create stl exportOptions
+            stlExportOptions = exportMgr.createSTLExportOptions(occ, fileName)
+            stlExportOptions.sendToPrintUtility = False
+            stlExportOptions.isBinaryFormat = True
+            # options are .MeshRefinementLow .MeshRefinementMedium .MeshRefinementHigh
+            stlExportOptions.meshRefinement = adsk.fusion.MeshRefinementSettings.MeshRefinementLow
+            exportMgr.execute(stlExportOptions)
+        except Exception as e:
+            print('Occurrence ' + occ.name + ' has something wrong: ' + str(e)[:120])
 
 
 def file_dialog(ui):

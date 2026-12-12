@@ -106,30 +106,37 @@ def make_inertial_dict(root, msg):
     msg: str
         Tell the status
     """
-    # Get component properties.      
-    allOccs = root.occurrences
+    utils.set_reference_base(root)
+    # 根装配的全部 occurrence（含嵌套子装配）。
+    allOccs = root.allOccurrences
     inertial_dict = {}
     
     for occs in allOccs:
-        # Skip the root component.
+        # 空壳 occurrence（子装配容器本身）没有实体，不生成 link。
+        try:
+            if occs.bRepBodies.count == 0:
+                continue
+        except Exception:
+            pass
         occs_dict = {}
         prop = occs.getPhysicalProperties(adsk.fusion.CalculationAccuracy.VeryHighCalculationAccuracy)
         
-        occs_dict['name'] = re.sub('[ :()]', '_', occs.name)
+        occs_dict['name'] = utils.link_name_of(occs)
 
         mass = prop.mass  # kg
         occs_dict['mass'] = mass
-        center_of_mass = [_/100.0 for _ in prop.centerOfMass.asArray()] ## cm to m
+        # getPhysicalProperties 返回的是根装配坐标系量；URDF 的 link 原点统一在
+        # base_link 坐标系，所以质心和惯量都要先转到该坐标系。
+        center_of_mass = [v / 100.0 for v in
+                          utils.point_to_base(prop.centerOfMass.asArray(), root)]
         occs_dict['center_of_mass'] = center_of_mass
 
         # https://help.autodesk.com/view/fusion360/ENU/?guid=GUID-ce341ee6-4490-11e5-b25b-f8b156d7cd97
         (_, xx, yy, zz, xy, yz, xz) = prop.getXYZMomentsOfInertia()
-        moment_inertia_world = [_ / 10000.0 for _ in [xx, yy, zz, xy, yz, xz] ] ## kg / cm^2 -> kg/m^2
-        occs_dict['inertia'] = utils.origin2center_of_mass(moment_inertia_world, center_of_mass, mass)
+        moment_inertia = [_ / 10000.0 for _ in [xx, yy, zz, xy, yz, xz]] ## kg / cm^2 -> kg/m^2
+        moment_inertia = utils.inertia_to_base(moment_inertia, root)
+        occs_dict['inertia'] = utils.origin2center_of_mass(moment_inertia, center_of_mass, mass)
         
-        if occs.component.name == utils.root_component_name():
-            inertial_dict['base_link'] = occs_dict
-        else:
-            inertial_dict[re.sub('[ :()]', '_', occs.name)] = occs_dict
+        inertial_dict[utils.link_name_of(occs)] = occs_dict
 
     return inertial_dict, msg

@@ -38,6 +38,21 @@ def write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict,
     """
     appearance_dict = appearance_dict or {}
 
+    def rpy_matrix(rpy):
+        import math
+        r_, p_, y_ = rpy
+        cr_, sr_ = math.cos(r_), math.sin(r_)
+        cp_, sp_ = math.cos(p_), math.sin(p_)
+        cy_, sy_ = math.cos(y_), math.sin(y_)
+        return [[cy_ * cp_, cy_ * sp_ * sr_ - sy_ * cr_, cy_ * sp_ * cr_ + sy_ * sr_],
+                [sy_ * cp_, sy_ * sp_ * sr_ + cy_ * cr_, sy_ * sp_ * cr_ - cy_ * sr_],
+                [-sp_, cp_ * sr_, cp_ * cr_]]
+
+    def to_link_frame(world_delta, rpy_world):
+        """世界坐标系的质心位移转到 link 局部坐标系（旋转矩阵的转置）。"""
+        R = rpy_matrix(rpy_world)
+        return [sum(R[k][i] * world_delta[k] for k in range(3)) for i in range(3)]
+
     def material_of(link_name):
         entry = appearance_dict.get(link_name)
         return entry['material'] if entry else 'silver'
@@ -58,8 +73,10 @@ def write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict,
         # others
         for joint in joints_dict:
             name = joints_dict[joint]['child']
-            center_of_mass = \
-                [ i-j for i, j in zip(inertial_dict[name]['center_of_mass'], joints_dict[joint]['xyz'])]
+            world_delta = [i - j for i, j in zip(
+                inertial_dict[name]['center_of_mass'], joints_dict[joint]['xyz'])]
+            center_of_mass = to_link_frame(
+                world_delta, joints_dict[joint].get('rpy_world', [0.0, 0.0, 0.0]))
             link = Link.Link(name=name, xyz=joints_dict[joint]['xyz'],\
                 center_of_mass=center_of_mass,\
                 repo=repo, mass=inertial_dict[name]['mass'],\

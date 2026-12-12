@@ -133,19 +133,65 @@ def make_joints_dict(root, msg, motion_links=None):
     'fixed', 'revolute', 'prismatic', 'Cylinderical',
     'PinSlot', 'Planner', 'Ball']  # these are the names in urdf
 
+    utils.set_reference_base(root)
+
     joints_dict = {}
     # joint 名 -> entityToken，供后面把 Motion Link 的两端解析回 joint 名。
     joint_token = {}
 
-    def relative_rpy(parent_occurrence, child_occurrence):
-        """把 Fusion 父子 occurrence 的相对旋转转换为 URDF roll-pitch-yaw。"""
+    # 关节可能定义在任何子装配组件里（例如嵌套云台的 joint_6），不能只读 root.joints。
+    root_occurrences = list(root.allOccurrences)
+    root_occ_by_path = {}
+    for occ in root_occurrences:
         try:
-            pm = parent_occurrence.transform.asArray()
-            cm = child_occurrence.transform.asArray()
-            # Fusion 矩阵按行读取旋转块；父旋转正交，因此逆矩阵等于转置。
-            pr = [[pm[0], pm[1], pm[2]], [pm[4], pm[5], pm[6]], [pm[8], pm[9], pm[10]]]
-            cr = [[cm[0], cm[1], cm[2]], [cm[4], cm[5], cm[6]], [cm[8], cm[9], cm[10]]]
-            rr = [[sum(pr[k][i] * cr[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+            root_occ_by_path[occ.fullPathName] = occ
+        except Exception:
+            root_occ_by_path[occ.name] = occ
+    design = getattr(root, 'parentDesign', None) or adsk.core.Application.get().activeProduct
+    try:
+        all_components = list(design.allComponents)
+    except Exception:
+        all_components = [root]
+
+    def resolve_root_occurrence(joint_occurrence, owner_component):
+        """把关节两端的 occurrence 统一映射回根装配上下文。
+
+        嵌套组件里的 joint.occurrenceOne 的 fullPathName 只含组件内路径
+        （如 `astra支架:1`），必须补上该组件在根装配中的路径前缀才能和
+        root.allOccurrences 对上；顶层关节不需要前缀。"""
+        try:
+            local_path = joint_occurrence.fullPathName
+        except Exception:
+            local_path = joint_occurrence.name
+        owner_occ = utils.root_occurrence_of_component(root, owner_component)
+        if owner_occ is not None:
+            try:
+                prefix = owner_occ.fullPathName
+            except Exception:
+                prefix = owner_occ.name
+            if prefix and local_path != prefix:
+                full_path = prefix + '+' + local_path
+                if full_path in root_occ_by_path:
+                    return root_occ_by_path[full_path]
+        if local_path in root_occ_by_path:
+            return root_occ_by_path[local_path]
+        # 退化情况：按路径后缀匹配，宁愿报错也不要静默用错 occurrence。
+        matches = [o for o in root_occurrences
+                   if getattr(o, 'fullPathName', o.name).endswith('+' + local_path)]
+        if len(matches) == 1:
+            return matches[0]
+        raise RuntimeError('找不到关节 %s 的根装配 occurrence：%s' % (
+            getattr(joint_occurrence, 'name', '?'), local_path))
+
+    def world_translation(occurrence):
+        """世界矩阵里的平移部分，单位 cm。"""
+        m = utils.world_matrix(occurrence)
+        return [m[3], m[7], m[11]]
+
+    def rpy_from_matrix(m):
+        """把 Fusion 归一化后的 4x4 矩阵里的旋转块转成 URDF roll-pitch-yaw。"""
+        try:
+            rr = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]]
 
             def matrix_of(rpy):
                 r_, p_, y_ = rpy
@@ -173,12 +219,21 @@ def make_joints_dict(root, msg, motion_links=None):
         except Exception:
             return [0.0, 0.0, 0.0]
 
-    def axis_in_child(joint, world_axis):
-        """Fusion 的 rotationAxisVector / slideDirectionVector 是模型空间方向，
-        而 URDF 的 <axis> 必须写在子连杆坐标系里。实测七个关节全部等于世界轴，
-        不转换会让关节绕错误的方向转（子件姿态不为单位阵时必然错）。"""
+    def relative_rpy(parent_occurrence, child_occurrence):
+        """父子 occurrence 的相对旋转（URDF 关节 rpy）。"""
+        pm = utils.world_matrix(parent_occurrence)
+        cm = utils.world_matrix(child_occurrence)
+        pr = [[pm[0], pm[1], pm[2]], [pm[4], pm[5], pm[6]], [pm[8], pm[9], pm[10]]]
+        cr = [[cm[0], cm[1], cm[2]], [cm[4], cm[5], cm[6]], [cm[8], cm[9], cm[10]]]
+        rr = [[sum(pr[k][i] * cr[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+        return rpy_from_matrix([rr[0][0], rr[0][1], rr[0][2], 0,
+                                rr[1][0], rr[1][1], rr[1][2], 0,
+                                rr[2][0], rr[2][1], rr[2][2], 0, 0, 0, 0, 1])
+
+    def axis_in_child(world_axis, child_occurrence):
+        """Fusion 给的是模型空间方向，URDF 的 <axis> 要写在子连杆坐标系里。"""
         try:
-            a = joint.occurrenceOne.transform.asArray()
+            a = utils.world_matrix(child_occurrence)
             R = [[a[0], a[1], a[2]], [a[4], a[5], a[6]], [a[8], a[9], a[10]]]
             local = [sum(R[k][i] * world_axis[k] for k in range(3)) for i in range(3)]
             norm = math.sqrt(sum(v * v for v in local)) or 1.0
@@ -186,22 +241,42 @@ def make_joints_dict(root, msg, motion_links=None):
         except Exception:
             return list(world_axis)
 
-    # 同时读取普通 Joint 和 AsBuiltJoint；原版只读 root.joints，会漏掉固定关系。
+    def axis_to_root(world_axis, owner_component):
+        """把关节轴从所属组件/根装配坐标系转到 base_link 坐标系。
+
+        Fusion 给的 rotationAxisVector 对根关节是根装配坐标，对嵌套关节是所属
+        子装配坐标；而 URDF 的 base_link 自身可能带旋转，因此最后还要抵消它。"""
+        axis = list(world_axis)
+        owner_occ = utils.root_occurrence_of_component(root, owner_component)
+        if owner_occ is not None:
+            try:
+                # 这里必须用原始 transform：owner 在根装配坐标系下的旋转，
+                # 随后统一由 vector_to_base 抵消 base_link 自身的旋转。
+                a = owner_occ.transform.asArray()
+                R = [[a[0], a[1], a[2]], [a[4], a[5], a[6]], [a[8], a[9], a[10]]]
+                axis = [sum(R[i][j] * axis[j] for j in range(3)) for i in range(3)]
+            except Exception:
+                pass
+        return utils.vector_to_base(axis, root)
+
+    # 同时读取普通 Joint 和 AsBuiltJoint；关节可能挂在任意子装配组件下。
     joints = []
     seen_tokens = set()
-    for collection_name in ('joints', 'asBuiltJoints'):
-        try:
-            collection = getattr(root, collection_name)
+    for component in all_components:
+        for collection_name in ('joints', 'asBuiltJoints'):
+            try:
+                collection = getattr(component, collection_name)
+            except Exception:
+                continue
             for item in collection:
                 token = getattr(item, 'entityToken', None) or str(id(item))
                 if token not in seen_tokens:
                     seen_tokens.add(token)
-                    joints.append(item)
-        except Exception:
-            # 兼容没有 asBuiltJoints 属性的 Fusion 版本。
-            pass
+                    joints.append((item, component))
 
-    for joint in joints:
+    for joint, owner_component in joints:
+        occ_one = resolve_root_occurrence(joint.occurrenceOne, owner_component)
+        occ_two = resolve_root_occurrence(joint.occurrenceTwo, owner_component)
         joint_dict = {}
         joint_type = joint_type_list[joint.jointMotion.jointType]
         joint_dict['type'] = joint_type
@@ -212,14 +287,16 @@ def make_joints_dict(root, msg, motion_links=None):
         joint_dict['mimic'] = None
         joint_dict['upper_limit'] = 0.0
         joint_dict['lower_limit'] = 0.0
-        joint_dict['rpy'] = relative_rpy(joint.occurrenceTwo, joint.occurrenceOne)
+        joint_dict['rpy'] = relative_rpy(occ_two, occ_one)
+        # 子 link 在 base_link 坐标系下的姿态，供 Write.py 把世界系质心写回 link 局部系。
+        joint_dict['rpy_world'] = rpy_from_matrix(utils.world_matrix(occ_one))
         joint_dict['joint_origin'] = None
         
         # support  "Revolute", "Rigid" and "Slider"
         if joint_type == 'revolute':
-            world_axis = joint.jointMotion.rotationAxisVector.asArray()
+            world_axis = axis_to_root(joint.jointMotion.rotationAxisVector.asArray(), owner_component)
             joint_dict['axis_world'] = [round(i, 6) for i in world_axis]
-            joint_dict['axis'] = [round(i, 6) for i in axis_in_child(joint, world_axis)] ## In Fusion, exported axis is normalized.
+            joint_dict['axis'] = [round(i, 6) for i in axis_in_child(world_axis, occ_one)] ## In Fusion, exported axis is normalized.
             max_enabled = joint.jointMotion.rotationLimits.isMaximumValueEnabled
             min_enabled = joint.jointMotion.rotationLimits.isMinimumValueEnabled            
             if max_enabled and min_enabled:  
@@ -235,9 +312,9 @@ def make_joints_dict(root, msg, motion_links=None):
                 joint_dict['type'] = 'continuous'
                 
         elif joint_type == 'prismatic':
-            world_axis = joint.jointMotion.slideDirectionVector.asArray()
+            world_axis = axis_to_root(joint.jointMotion.slideDirectionVector.asArray(), owner_component)
             joint_dict['axis_world'] = [round(i, 6) for i in world_axis]
-            joint_dict['axis'] = [round(i, 6) for i in axis_in_child(joint, world_axis)]  # Also normalized
+            joint_dict['axis'] = [round(i, 6) for i in axis_in_child(world_axis, occ_one)]  # Also normalized
             max_enabled = joint.jointMotion.slideLimits.isMaximumValueEnabled
             min_enabled = joint.jointMotion.slideLimits.isMinimumValueEnabled            
             if max_enabled and min_enabled:  
@@ -252,11 +329,8 @@ def make_joints_dict(root, msg, motion_links=None):
         elif joint_type == 'fixed':
             pass
         
-        if joint.occurrenceTwo.component.name == utils.root_component_name():
-            joint_dict['parent'] = 'base_link'
-        else:
-            joint_dict['parent'] = re.sub('[ :()]', '_', joint.occurrenceTwo.name)
-        joint_dict['child'] = re.sub('[ :()]', '_', joint.occurrenceOne.name)
+        joint_dict['parent'] = utils.link_name_of(occ_two)
+        joint_dict['child'] = utils.link_name_of(occ_one)
         
         
         #There seem to be a problem with geometryOrOriginTwo. To calcualte the correct orogin of the generated stl files following approach was used.
@@ -284,9 +358,9 @@ def make_joints_dict(root, msg, motion_links=None):
         try:
             xyz_from_one_to_joint = joint.geometryOrOriginOne.origin.asArray() # Relative Joint pos
             xyz_from_two_to_joint = joint.geometryOrOriginTwo.origin.asArray() # Relative Joint pos
-            xyz_of_one            = joint.occurrenceOne.transform.translation.asArray() # Link origin
-            xyz_of_two            = joint.occurrenceTwo.transform.translation.asArray() # Link origin
-            M_two = joint.occurrenceTwo.transform.asArray() # Matrix as a 16 element array.
+            xyz_of_one            = world_translation(occ_one) # Link origin
+            xyz_of_two            = world_translation(occ_two) # Link origin
+            M_two = utils.world_matrix(occ_two) # Matrix as a 16 element array.
 
         # Compose joint position
             case1 = allclose(xyz_from_two_to_joint, xyz_from_one_to_joint)
@@ -314,7 +388,7 @@ def make_joints_dict(root, msg, motion_links=None):
                         msg = (joint.name + " is an AsBuiltJoint with unsupported motion type; "
                                "convert it to a normal Joint before exporting.")
                         break
-                    data = joint.occurrenceOne.transform.translation.asArray()
+                    data = world_translation(occ_one)
                     joint_dict['xyz'] = [round(i / 100.0, 6) for i in data]
                 except Exception:
                     msg = (joint.name + " doesn't have a readable joint origin. "
@@ -326,7 +400,7 @@ def make_joints_dict(root, msg, motion_links=None):
         # 最终得到 URDF 需要的 child - parent 相对位移。
         # 这也统一修复普通 Joint 与 AsBuiltJoint 的坐标差异。
         try:
-            child_world = joint.occurrenceOne.transform.translation.asArray()
+            child_world = world_translation(occ_one)
             joint_dict['xyz'] = [round(value / 100.0, 6) for value in child_world]
         except Exception:
             msg = joint.name + " doesn't have a readable occurrence transform."
@@ -336,9 +410,9 @@ def make_joints_dict(root, msg, motion_links=None):
         # 所以这里用 child occurrence 的原点，而不是 joint origin（约束点，可能落在
         # 构件上任意位置）。用 joint origin 会让每段 link 相对自己的 mesh 错位。
         try:
-            joint_world = joint.occurrenceOne.transform.translation.asArray()
-            parent_world = joint.occurrenceTwo.transform.translation.asArray()
-            matrix = joint.occurrenceTwo.transform.asArray()
+            joint_world = world_translation(occ_one)
+            parent_world = world_translation(occ_two)
+            matrix = utils.world_matrix(occ_two)
             delta = [joint_world[i] - parent_world[i] for i in range(3)]
             # Fusion 矩阵的旋转块按列存储，转置后把世界向量转换到父坐标系。
             local = [
@@ -350,9 +424,9 @@ def make_joints_dict(root, msg, motion_links=None):
         except Exception:
             # AsBuiltJoint 没有关节原点，用父子 occurrence 的相对位置作为固定原点。
             try:
-                child_world = joint.occurrenceOne.transform.translation.asArray()
-                parent_world = joint.occurrenceTwo.transform.translation.asArray()
-                matrix = joint.occurrenceTwo.transform.asArray()
+                child_world = world_translation(occ_one)
+                parent_world = world_translation(occ_two)
+                matrix = utils.world_matrix(occ_two)
                 delta = [child_world[i] - parent_world[i] for i in range(3)]
                 local = [
                     matrix[0] * delta[0] + matrix[4] * delta[1] + matrix[8] * delta[2],

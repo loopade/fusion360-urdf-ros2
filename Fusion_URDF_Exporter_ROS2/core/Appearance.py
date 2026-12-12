@@ -152,11 +152,16 @@ def make_appearance_dict(root):
     键与 ``Link.make_inertial_dict`` 保持一致：根 occurrence 用 ``base_link``，
     其余用清洗后的 occurrence 名，这样 Write 里可以直接按 link 名查。
     """
+    utils.set_reference_base(root)
     raw = []
     names = []
-    for i in range(root.occurrences.count):
-        occ = root.occurrences.item(i)
-        name = 'base_link' if occ.component.name == utils.root_component_name() else sanitize_name(occ.name)
+    for occ in root.allOccurrences:
+        try:
+            if occ.bRepBodies.count == 0:
+                continue
+        except Exception:
+            pass
+        name = utils.link_name_of(occ)
         rgba, label = resolve_color(occ)
         names.append((name, tuple(round(c, 6) for c in rgba)))
         raw.append((rgba, label))
