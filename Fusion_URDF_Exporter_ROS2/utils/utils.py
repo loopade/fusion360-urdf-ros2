@@ -110,13 +110,17 @@ def _from_array(A):
 def world_matrix(occ):
     """返回 occurrence 相对于 base_link occurrence 的 4x4 矩阵（cm）。
 
-    必须传 root.allOccurrences 里的 occurrence：关节上下文里的 transform 是
-    相对子装配的。`transform2` 是全局坐标，也不用。
+    必须用 transform2（相对根装配的全局坐标）。transform 对嵌套子装配里的
+    occurrence 只给出相对其直接父件的局部坐标：例如两层嵌套的 Astra 相机，
+    transform 把它放到 base_link 下方 153 mm，而 transform2 是正确的上方
+    109 mm；两者差 90° 旋转 + 33 cm 平移，会让刚性连接的相机与支架错开
+    25 cm。顶层 occurrence 的 transform 与 transform2 相同，故改动只影响
+    嵌套件。关节上下文里的 occurrence 仍需先映射回 root.allOccurrences。
     """
     try:
-        M = occ.transform.asArray()
-    except Exception:
         M = occ.transform2.asArray()
+    except Exception:
+        M = occ.transform.asArray()
     key = None
     try:
         root = occ.component.parentDesign.rootComponent
