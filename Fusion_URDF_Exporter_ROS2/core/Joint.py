@@ -118,8 +118,8 @@ def make_joints_dict(root, msg, motion_links=None):
     msg: str
         Tell the status
     motion_links: adsk.core.ObjectCollection
-        装配里的 Motion Link 集合；传入后会为未被 ``*_slave`` 命名规则
-        覆盖的从动关节补充 mimic。
+        装配里的 Motion Link 集合；按其 valueOne/valueTwo（传动比）与
+        isReversed（方向）生成 mimic，优先于 ``*_slave`` 命名约定。
         
     Returns
     ----------
@@ -441,32 +441,14 @@ def make_joints_dict(root, msg, motion_links=None):
         joints_dict[joint.name] = joint_dict
         joint_token[joint.name] = getattr(joint, 'entityToken', None)
 
-    # 从动关节自动生成 <mimic>：名字以 _slave 结尾的关节跟随去掉后缀的主关节。
-    # 倍率符号由两轴在模型空间的方向决定——啮合齿轮必然反向转：
-    # 主从世界轴同向时，相同角度会让两者同向转，必须取 -1 才能反向；
-    # 反向时取 +1。斜交（锥齿轮）无法只凭几何判定，默认 -1 交由实物核对。
-    for name in list(joints_dict):
-        jd = joints_dict[name]
-        if not name.endswith('_slave'):
-            continue
-        master = name[:-len('_slave')]
-        md = joints_dict.get(master)
-        if md is None:
-            continue
-        aw, mw = jd.get('axis_world'), md.get('axis_world')
-        if not aw or not mw:
-            continue
-        dot = sum(a * b for a, b in zip(aw, mw))
-        if abs(dot) < 0.999:
-            print('[warn] %s 与 %s 的轴不正交也不平行（点积 %.3f），倍率按 -1 生成，请核对' % (
-                name, master, dot))
-        jd['mimic'] = {'joint': master,
-                       'multiplier': -1.0 if dot >= 0 else 1.0,
-                       'offset': 0.0}
-
-    # 补充：Fusion Motion Link 是显式声明的运动耦合，比命名约定更权威。
-    # 只填补上一步没覆盖到的关节（``*_slave`` 已判定的保持不变），
-    # 避免两套规则互相覆盖。
+    # 机械耦合（URDF <mimic>）。两条来源按权威性排序：
+    #   1. Fusion Motion Link：装配里显式声明的传动关系
+    #      （jointOne 转 valueOne 时 jointTwo 转 valueTwo，isReversed 翻转方向）。
+    #      倍率幅值 = |valueTwo / valueOne|；方向再折算到两关节在 URDF 里的轴：
+    #      轴同向时 URDF 必须取负，反向取正。
+    #   2. ``*_slave`` 命名约定：没有 Motion Link 时按 1:1 反向兜底（同样折算轴方向）。
+    # 第 1 条不能被第 2 条覆盖：旧实现先给 ``_slave`` 写默认 ±1，再用
+    # ``if mimic: continue`` 跳过 Motion Link，把 360°:270° 齿轮导成了 1:1。
     if motion_links is None:
         try:
             motion_links = list(root.motionLinks)
@@ -485,10 +467,10 @@ def make_joints_dict(root, msg, motion_links=None):
         if token:
             joint_name_by_token[token] = name
 
-    def _endpoint(link, *names):
+    def _endpoint(obj, *names):
         for attr in names:
             try:
-                value = getattr(link, attr)
+                value = getattr(obj, attr)
                 if value is not None:
                     return value
             except Exception:
@@ -504,24 +486,64 @@ def make_joints_dict(root, msg, motion_links=None):
         name = getattr(value, 'name', None)
         return name if name in joints_dict else None
 
+    def _same_axis(target_name, source_name):
+        """两轴世界方向同向返回 +1，反向返回 -1，轴缺失返回 None。"""
+        aw = joints_dict[target_name].get('axis_world')
+        mw = joints_dict[source_name].get('axis_world')
+        if not aw or not mw:
+            return None
+        dot = sum(a * b for a, b in zip(aw, mw))
+        if abs(dot) < 0.999:
+            print('[warn] %s 与 %s 的轴不平行（点积 %.3f），按同向处理，请核对' % (
+                target_name, source_name, dot))
+        return 1.0 if dot >= 0 else -1.0
+
     for motion_link in motion_links:
+        if getattr(motion_link, 'isSuppressed', False):
+            continue
         source = _endpoint(motion_link, 'jointOne', 'joint1', 'firstJoint', 'sourceJoint')
         target = _endpoint(motion_link, 'jointTwo', 'joint2', 'secondJoint', 'targetJoint')
         source_name, target_name = _resolve(source), _resolve(target)
         if not source_name or not target_name or target_name == source_name:
             continue
-        if joints_dict[target_name].get('mimic'):
-            continue
         try:
-            multiplier = float(_endpoint(motion_link, 'ratio', 'linkRatio', 'motionRatio'))
-        except Exception:
-            multiplier = 1.0
+            v_one = float(motion_link.valueOne.value)
+            v_two = float(motion_link.valueTwo.value)
+            if abs(v_one) < 1e-12:
+                raise ValueError('valueOne 为 0')
+            ratio = abs(v_two / v_one)
+        except Exception as exc:
+            print('[warn] Motion Link %s 读不到 valueOne/valueTwo（%s），按 1:1 处理' % (
+                getattr(motion_link, 'name', '?'), exc))
+            ratio = 1.0
+        same = _same_axis(target_name, source_name)
+        if same is None:
+            same = 1.0
+            print('[warn] Motion Link %s 的关节缺少世界轴，按同向处理，请核对' % (
+                getattr(motion_link, 'name', '?')))
+        direction = -1.0 if getattr(motion_link, 'isReversed', False) else 1.0
+        multiplier = round(ratio * same * direction, 6)
         joints_dict[target_name]['mimic'] = {
             'joint': source_name,
-            'multiplier': round(multiplier, 6),
+            'multiplier': multiplier,
             'offset': 0.0,
         }
-        print('[info] Motion Link: %s 跟随 %s，倍率 %.6f' % (
-            target_name, source_name, multiplier))
+        print('[info] Motion Link %s: %s 跟随 %s，倍率 %.6f'
+              '（valueTwo/valueOne=%.6f，isReversed=%s）'
+              % (getattr(motion_link, 'name', '?'), target_name, source_name,
+                 multiplier, ratio, getattr(motion_link, 'isReversed', None)))
+
+    # 只有未被 Motion Link 覆盖的从动关节才用 ``*_slave`` 命名约定 1:1 反向兜底。
+    for name in list(joints_dict):
+        jd = joints_dict[name]
+        if not name.endswith('_slave') or jd.get('mimic'):
+            continue
+        master = name[:-len('_slave')]
+        if master not in joints_dict:
+            continue
+        same = _same_axis(name, master)
+        if same is None:
+            continue
+        jd['mimic'] = {'joint': master, 'multiplier': -same, 'offset': 0.0}
 
     return joints_dict, msg

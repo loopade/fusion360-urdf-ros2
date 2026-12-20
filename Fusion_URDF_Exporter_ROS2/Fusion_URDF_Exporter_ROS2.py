@@ -87,7 +87,7 @@ def run(context):
 
             # Generate joints_dict. All joints are related to root.
             joints_dict, msg = Joint.make_joints_dict(
-                root, msg, getattr(design, 'motionLinks', None)
+                root, msg, getattr(root, 'motionLinks', None)
             )
             if msg != success_msg:
                 ui.messageBox(msg, title)
@@ -145,7 +145,7 @@ def run(context):
 
             # Generate joints_dict. All joints are related to root.
             joints_dict, msg = Joint.make_joints_dict(
-                root, msg, getattr(design, 'motionLinks', None)
+                root, msg, getattr(root, 'motionLinks', None)
             )
             if msg != success_msg:
                 ui.messageBox(msg, title)
