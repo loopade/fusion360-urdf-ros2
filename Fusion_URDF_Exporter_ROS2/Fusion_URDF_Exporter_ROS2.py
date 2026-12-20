@@ -105,12 +105,17 @@ def run(context):
 
             links_xyz_dict = {}
 
+            # 用户坐标系（如 camera_optical_frame）导出为固定坐标系帧
+            frames, frame_warnings = utils.user_coordinate_frames(root)
+            for w in frame_warnings:
+                print('[warn] ' + w)
+
             # 每个 occurrence 的显示颜色，供 link 的 <material> 和 materials.xacro 使用
             appearance_dict = Appearance.make_appearance_dict(root)
 
             # --------------------
             # Generate URDF
-            Write.write_urdf_sim(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir, appearance_dict)
+            Write.write_urdf_sim(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir, appearance_dict, frames)
             Write.write_materials_xacro(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir, appearance_dict)
             Write.write_ros2control_xacro(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir)
             Write.write_gazebo_sim_xacro(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir)
@@ -158,12 +163,17 @@ def run(context):
 
             links_xyz_dict = {}
 
+            # 用户坐标系（如 camera_optical_frame）导出为固定坐标系帧
+            frames, frame_warnings = utils.user_coordinate_frames(root)
+            for w in frame_warnings:
+                print('[warn] ' + w)
+
             # 每个 occurrence 的显示颜色，供 link 的 <material> 和 materials.xacro 使用
             appearance_dict = Appearance.make_appearance_dict(root)
 
             # --------------------
             # Generate URDF
-            Write.write_urdf(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir, appearance_dict)
+            Write.write_urdf(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir, appearance_dict, frames)
             Write.write_materials_xacro(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir, appearance_dict)
             Write.write_transmissions_xacro(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir)
             Write.write_gazebo_xacro(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir)

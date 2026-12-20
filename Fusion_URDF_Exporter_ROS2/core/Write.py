@@ -140,6 +140,36 @@ def write_joint_urdf(joints_dict, repo, links_xyz_dict, file_name):
             f.write(joint.joint_xml)
             f.write('\n')
 
+def write_frame_links(frames, file_name):
+    """Write user-coordinate-system frames as pure frame links.
+
+    frames: {name: {name, parent, xyz, rpy, source}}. These links carry no STL,
+    no <visual>/<collision> and no <inertial>; they only define a coordinate
+    frame published by TF. A frame is not a physical body, so it has no mass.
+    Downstream MJCF builders must tolerate a link without inertia (fixed joint,
+    no actuator); no fake inertia is injected here.
+    """
+    with open(file_name, mode='a', encoding='utf-8', newline='') as f:
+        for name in frames:
+            link = Element('link')
+            link.attrib = {'name': name}
+            f.write("\n".join(utils.prettify(link).split("\n")[1:]))
+            f.write('\n')
+
+
+def write_frame_joints(frames, file_name):
+    """Write each frame as a fixed joint under its owner component link."""
+    with open(file_name, mode='a', encoding='utf-8', newline='') as f:
+        for name, fr in frames.items():
+            joint = Joint.Joint(name=name + '_joint', joint_type='fixed',
+                                xyz=fr['xyz'], axis=[0, 0, 0],
+                                parent=fr['parent'], child=name,
+                                upper_limit=0.0, lower_limit=0.0, rpy=fr['rpy'])
+            joint.make_joint_xml()
+            f.write(joint.joint_xml)
+            f.write('\n')
+
+
 def write_gazebo_endtag(file_name):
     """
     Write about gazebo_plugin and the </robot> tag at the end of the urdf
@@ -154,7 +184,7 @@ def write_gazebo_endtag(file_name):
         f.write('</robot>\n')
 
 
-def write_urdf(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir, appearance_dict=None):
+def write_urdf(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir, appearance_dict=None, frames=None):
     try: os.mkdir(save_dir + '/urdf')
     except: pass
 
@@ -173,9 +203,12 @@ def write_urdf(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_n
 
     write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict, appearance_dict)
     write_joint_urdf(joints_dict, repo, links_xyz_dict, file_name)
+    if frames:
+        write_frame_links(frames, file_name)
+        write_frame_joints(frames, file_name)
     write_gazebo_endtag(file_name)
 
-def write_urdf_sim(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir, appearance_dict=None):
+def write_urdf_sim(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir, appearance_dict=None, frames=None):
     try: os.mkdir(save_dir + '/urdf')
     except: pass
 
@@ -194,6 +227,9 @@ def write_urdf_sim(joints_dict, links_xyz_dict, inertial_dict, package_name, rob
 
     write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict, appearance_dict)
     write_joint_urdf(joints_dict, repo, links_xyz_dict, file_name)
+    if frames:
+        write_frame_links(frames, file_name)
+        write_frame_joints(frames, file_name)
     write_gazebo_endtag(file_name)
 
 

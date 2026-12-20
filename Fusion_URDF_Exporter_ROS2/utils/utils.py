@@ -98,6 +98,96 @@ def vector_to_base(v, root):
     return [sum(R[k][i] * v[k] for k in range(3)) for i in range(3)]
 
 
+def matrix_to_rpy(a):
+    """把 Fusion 4x4 矩阵(asArray, 平移在 a[3]/a[7]/a[11]) 的旋转块转成 URDF ZYX rpy(弧度)。
+
+    与 Joint.py 的 rpy_from_matrix 同算法（含 gimbal 退化保护），供用户坐标系帧使用。
+    """
+    import math
+    rr = [[a[0], a[1], a[2]], [a[4], a[5], a[6]], [a[8], a[9], a[10]]]
+
+    def matrix_of(rpy):
+        r_, p_, y_ = rpy
+        cr_, sr_ = math.cos(r_), math.sin(r_)
+        cp_, sp_ = math.cos(p_), math.sin(p_)
+        cy_, sy_ = math.cos(y_), math.sin(y_)
+        return [[cy_ * cp_, cy_ * sp_ * sr_ - sy_ * cr_, cy_ * sp_ * cr_ + sy_ * sr_],
+                [sy_ * cp_, sy_ * sp_ * sr_ + cy_ * cr_, sy_ * sp_ * cr_ - cy_ * sr_],
+                [-sp_, cp_ * sr_, cp_ * cr_]]
+
+    def residual(cand):
+        m = matrix_of(cand)
+        return sum((m[i][j] - rr[i][j]) ** 2 for i in range(3) for j in range(3))
+
+    pitch = math.asin(max(-1.0, min(1.0, -rr[2][0])))
+    cands = []
+    if abs(math.cos(pitch)) > 1e-9:
+        cands.append([math.atan2(rr[2][1], rr[2][2]), pitch, math.atan2(rr[1][0], rr[0][0])])
+    cands.append([0.0, pitch, math.atan2(-rr[0][1], rr[1][1])])
+    best = min(cands, key=residual)
+    return [round(best[0], 6), round(best[1], 6), round(best[2], 6)]
+
+
+def user_coordinate_frames(root):
+    """收集装配中所有 userCoordinateSystem，生成 URDF 固定坐标系帧定义。
+
+    返回 (frames, warnings)，frames = {name: {name, parent, xyz, rpy, source}}。
+
+    每个 UCS 的 transform 是相对所属组件局部系的位姿；而 URDF link 的坐标系
+    就是其 STL 的组件局部系（visual origin 恒为 0），故该 transform 可直接作为
+    parent link 下 fixed joint 的 origin，无需再叠加 base_link/world 变换。
+    组件若在装配中实例化多次，为每个 occurrence 各生成一个帧。
+    """
+    frames = {}
+    warnings = []
+    try:
+        design = getattr(root, 'parentDesign', None) or adsk.core.Application.get().activeProduct
+        all_components = list(design.allComponents)
+    except Exception:
+        all_components = [root]
+    for component in all_components:
+        try:
+            ucss = list(component.userCoordinateSystems)
+        except Exception:
+            ucss = []
+        if not ucss:
+            continue
+        parents = []
+        for occ in root.allOccurrences:
+            try:
+                same = (occ.component == component) or (occ.component.name == component.name)
+            except Exception:
+                same = False
+            if same:
+                parents.append(link_name_of(occ))
+        parents = sorted(set(parents))
+        for ucs in ucss:
+            ucs_name = getattr(ucs, 'name', '?')
+            try:
+                name = sanitize_occ_name(ucs_name)
+                a = [float(v) for v in ucs.transform.asArray()]
+                tr = ucs.transform.translation
+                xyz = [round(v / 100.0, 6) for v in (tr.x, tr.y, tr.z)]  # cm -> m
+                rpy = matrix_to_rpy(a)
+            except Exception as e:
+                warnings.append('用户坐标系 %s 位姿读取失败：%s' % (ucs_name, str(e)[:80]))
+                continue
+            if not parents:
+                warnings.append('用户坐标系 %s 的组件 %s 在装配中没有 occurrence，跳过'
+                                % (name, getattr(component, 'name', '?')))
+                continue
+            for idx, parent in enumerate(parents):
+                frame_name = name if len(parents) == 1 else '%s_%d' % (name, idx + 1)
+                frames[frame_name] = {
+                    'name': frame_name,
+                    'parent': parent,
+                    'xyz': xyz,
+                    'rpy': rpy,
+                    'source': 'userCoordinateSystem:%s@%s' % (ucs_name, getattr(component, 'name', '?')),
+                }
+    return frames, warnings
+
+
 def _to_array(M):
     """Fusion 矩阵 16 数组 -> 4x4 列表（行主序）。"""
     return [[M[4 * i + j] for j in range(4)] for i in range(4)]
